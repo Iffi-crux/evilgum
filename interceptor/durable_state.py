@@ -4,7 +4,11 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from interceptor.taint import TaintEngine, TaintLevel
+from interceptor.taint import TaintEngine, TaintLevel, _SATURATED
+
+# Durable per-session bound on stored source fingerprints. Past it the session
+# is saturated: every later sink call that carries any data is denied.
+MAX_SCOPE_VALUES = 20000
 
 
 class DurableState:
@@ -14,6 +18,21 @@ class DurableState:
         with self.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS tainted (scope TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS quarantine (tool TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE IF NOT EXISTS taint_values (scope TEXT NOT NULL, fp TEXT NOT NULL, PRIMARY KEY (scope, fp))")
+
+    def add_values(self, scope, fingerprints, limit=MAX_SCOPE_VALUES):
+        """Persist fingerprints atomically; saturate instead of dropping any."""
+        fingerprints = set(fingerprints)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            count = db.execute("SELECT COUNT(*) FROM taint_values WHERE scope=?", (scope,)).fetchone()[0]
+            if count + len(fingerprints) > limit:
+                fingerprints = {_SATURATED}
+            db.executemany("INSERT OR IGNORE INTO taint_values VALUES (?, ?)", [(scope, fp) for fp in fingerprints])
+
+    def values(self, scope):
+        with self.connect() as db:
+            return {row[0] for row in db.execute("SELECT fp FROM taint_values WHERE scope=?", (scope,))}
 
     @contextmanager
     def connect(self):
@@ -43,14 +62,16 @@ class DurableState:
 
 
 class DurableTaintEngine(TaintEngine):
-    """Coarse marks never expire automatically or depend on Redis survival.
+    """Taint state never expires automatically or depends on Redis survival.
 
+    Coarse mode keeps session marks; value mode keeps fingerprints of every
+    source output so a later sink is denied only when it carries that data.
     A new conversation needs a fresh trusted IdP session claim. The supported
     deployment has one process, which serializes decisions before forwarding.
     """
     def __init__(self, cfg, state, redis_client=None):
-        if cfg.taint_mode != "coarse":
-            raise ValueError("Durable production policy requires coarse taint mode")
+        if cfg.taint_mode not in ("coarse", "value"):
+            raise ValueError("Durable production policy requires coarse or value taint mode")
         super().__init__(cfg, redis_client)
         self.state = state
         self._decision_lock = asyncio.Lock()
@@ -66,6 +87,19 @@ class DurableTaintEngine(TaintEngine):
 
     async def untaint(self, session_id):
         raise RuntimeError("Production taint cannot be cleared through the runtime API")
+
+    async def capture_source_output(self, session_id, result):
+        fps = self._fingerprints(result)
+        if fps:
+            self.state.add_values(session_id, fps)
+        return len(fps)
+
+    async def _args_carry_tainted(self, session_id, arguments):
+        arg_fps = self._fingerprints(arguments)
+        if not arg_fps:
+            return False
+        stored = self.state.values(session_id)
+        return _SATURATED in stored or (bool(stored) and _SATURATED in arg_fps) or bool(arg_fps & stored)
 
 
 class SingleWorkerLock:

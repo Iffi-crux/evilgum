@@ -971,14 +971,18 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
             if not isinstance(tool, dict):
                 denial = fault(rpc_resp.get("id"), E_SCHEMA, "Invalid upstream tool definition")
                 continue
+            name = tool.get("name")
+            # Tools outside this principal's approval are hidden, never pinned and
+            # never callable (check_call still requires a pin), so an upstream that
+            # offers more tools than were approved must not break the listing.
+            if not (("*" in allowed or name in allowed) and (workload_tools is None or name in workload_tools)):
+                continue
             verdict = deps.schema_lock.check(tool)
             if not verdict.ok:
                 dispatch_alert("SchemaDriftRugPull", verdict.reason)
                 denial = fault(rpc_resp.get("id"), E_SCHEMA, f"ANTI_GRAVITY_INTERCEPT: {verdict.reason}")
                 continue
-            name = tool.get("name")
-            if ("*" in allowed or name in allowed) and (workload_tools is None or name in workload_tools):
-                filtered.append(tool)
+            filtered.append(tool)
         if denial is not None:
             return denial
         result["tools"] = filtered

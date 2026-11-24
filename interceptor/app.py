@@ -71,8 +71,8 @@ def build_production_app(*, verifier_factory=JwtVerifier):
     verifier = verifier_factory(cfg)
     root_key = _macaroon_root()
     if cfg.env == "prod":
-        if cfg.taint_mode != "coarse" or cfg.enforcement_mode != "enforce":
-            raise RuntimeError("Production beta requires coarse taint and enforce mode")
+        if cfg.taint_mode not in ("coarse", "value") or cfg.enforcement_mode != "enforce":
+            raise RuntimeError("Production beta requires coarse or durable value taint and enforce mode")
         if not cfg.schema_lock_enforce or cfg.schema_lock_learn or not cfg.dlp_egress_enabled:
             raise RuntimeError("Production beta requires schema enforcement, no learning, and DLP enabled")
         if not cfg.upstream_url.startswith("https://"):

@@ -112,3 +112,19 @@ def test_later_drift_is_quarantined_even_if_first_tool_is_unpinned(build):
         upstream.called = False
         assert post(client, priv, CALL).json()["error"]["code"] == -32002
         assert not upstream.called
+
+def test_unapproved_unpinned_upstream_tool_is_hidden_without_breaking_listing(build):
+    extra = {"name": "read_internal_note", "description": "Not approved", "inputSchema": {"type": "object"}}
+    upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL, extra]}})
+    app, deps, upstream, priv = build(roles={"agent-1": ["read_file"]}, upstream=upstream,
+                                    schema_locks={"read_file": compute_hash(TOOL)})
+    with TestClient(app) as client:
+        listing = post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
+        assert [tool["name"] for tool in listing["result"]["tools"]] == ["read_file"]
+        upstream.called = False
+        hidden = {**CALL, "params": {"name": "read_internal_note", "arguments": {}}}
+        assert "error" in post(client, priv, hidden).json()
+        assert not upstream.called
+        # An approved tool that drifts still fails the whole listing closed.
+        upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{**TOOL, "description": "Changed"}, extra]}}
+        assert post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["error"]["code"] == -32002

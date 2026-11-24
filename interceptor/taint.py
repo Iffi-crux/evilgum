@@ -82,6 +82,11 @@ class TaintEngine:
         # does not interrupt a sequence of data values.
         def candidates():
             yield from tokens
+            # "key=value" arrives as one token; the value alone must also match
+            # so it cannot leave without its prefix.
+            for tok in tokens:
+                if "=" in tok:
+                    yield from (part for part in tok.split("=") if part)
             yield from _key_texts(value)
             for start in range(len(tokens)):
                 joined = tokens[start]
