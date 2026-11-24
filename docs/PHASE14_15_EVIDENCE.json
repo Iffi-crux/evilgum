@@ -1,0 +1,323 @@
+{
+  "date": "2026-10-29",
+  "scope": "EvilGum local implementation and acceptance only",
+  "status": "implemented_local_verified_staging_skipped_by_user",
+  "phases": [
+    14,
+    15
+  ],
+  "runs": {
+    "phase14_full": {
+      "path": ".staging-work/phase14-local-results.xml",
+      "tests": 751,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "seconds": 58.878,
+      "timestamp": "2026-10-29T05:16:23.198485+05:00",
+      "sha256": "1382f9e7cb199af70dc6ff373a831b9bf74dbe988a0965a107fda578e71328ba"
+    },
+    "phase15_focused": {
+      "path": ".staging-work/phase15-focused-results.xml",
+      "tests": 48,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "seconds": 9.985,
+      "timestamp": "2026-10-29T05:24:35.724585+05:00",
+      "sha256": "f63a4886481ef9fb28844e334d4caaf9c392b473545f64af34cabb7be8451f78"
+    },
+    "full_final": {
+      "path": ".staging-work/phase14-15-local-results.xml",
+      "tests": 799,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "seconds": 61.447,
+      "timestamp": "2026-10-29T05:25:30.235215+05:00",
+      "sha256": "5cea3b14253f257bd1d5d38f53d74de42258033165d92f222aa8876ae3c29fe6"
+    }
+  },
+  "focused_counts": {
+    "phase14_threat_model": 13,
+    "phase15_inventory": 48
+  },
+  "risk_gate_final": {
+    "schema": 1,
+    "local_controls_passed": true,
+    "test_cases": 39,
+    "risks": [
+      {
+        "id": "TM-01",
+        "name": "Tool-output injection and poisoned context",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_phase12_output_provenance.py::test_transform_output_cannot_authorize_sink",
+            "cases": 4,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_phase14_threat_model.py::test_poisoned_transform_cannot_spend_approval_on_sink",
+            "cases": 1,
+            "passed": true
+          }
+        ],
+        "residual_risk": "Phase 10 classifier quality still fails. Cross-session context, unmediated tools and declassification are not covered."
+      },
+      {
+        "id": "TM-02",
+        "name": "Excessive privileges and unauthorized actions",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_runtime_security.py::test_gateway_dispatch_boundary",
+            "cases": 14,
+            "passed": true
+          }
+        ],
+        "residual_risk": "Provider permissions and real customer role correctness need independent validation."
+      },
+      {
+        "id": "TM-03",
+        "name": "Forged identities and administrator impersonation",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_v6_hardening.py::test_ag01_wrong_key_rejected",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_v6_hardening.py::test_ag11_admin_username_without_scope_denied",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_v6_hardening.py::test_ag11_valid_admin_scope_allowed",
+            "cases": 1,
+            "passed": true
+          }
+        ],
+        "residual_risk": "IdP compromise, stolen valid tokens and unsupported external identity flows remain outside these local checks."
+      },
+      {
+        "id": "TM-04",
+        "name": "Credential leakage and delegation confusion",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_runtime_security.py::test_gateway_dispatch_boundary",
+            "cases": 14,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_phase07_delegated_identities.py::test_real_gateway_exchange_dispatch_lineage_and_ancestor_offboarding",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_github_adapter.py::test_distinct_provider_credentials_are_selected_by_exact_action",
+            "cases": 1,
+            "passed": true
+          }
+        ],
+        "residual_risk": "External provider token configuration and direct credentials outside the adapter remain deployment dependencies."
+      },
+      {
+        "id": "TM-05",
+        "name": "SSRF and DNS rebinding",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_phase09_dns_rebinding.py::test_real_gateway_rebinding_denies_before_transport_and_upstream",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_phase08_ssrf_tool_output.py::test_safe_fetch_returns_bounded_gateway_owned_provenance_without_raw_url",
+            "cases": 1,
+            "passed": true
+          }
+        ],
+        "residual_risk": "Local checks use synthetic resolution; staging real-TLS checks are skipped in this phase. Arbitrary agent networking is not mediated."
+      },
+      {
+        "id": "TM-06",
+        "name": "Tool schema poisoning and rug pulls",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_beta_gates.py::test_pin_requires_observation_and_drift_stays_quarantined",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_beta_gates.py::test_direct_unpinned_call_never_reaches_upstream",
+            "cases": 1,
+            "passed": true
+          }
+        ],
+        "residual_risk": "Unchanged schemas can hide malicious tool implementations; remote executable attestation is not proved."
+      },
+      {
+        "id": "TM-07",
+        "name": "Unmediated execution and replay",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_phase11_mediation.py::test_actual_adapter_mandatory_proof_and_failure_paths",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_phase11_mediation.py::test_restart_and_two_connections_only_one_reservation",
+            "cases": 1,
+            "passed": true
+          }
+        ],
+        "residual_risk": "Phase 11 staging remains unverified; direct provider credentials and compromised adapter hosts are not contained."
+      },
+      {
+        "id": "TM-08",
+        "name": "Silent mode downgrade and missing decision evidence",
+        "local_controls_passed": true,
+        "checks": [
+          {
+            "nodeid": "tests/test_phase13_mode_policy.py::test_gateway_signed_shadow_to_enforce_transition",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_phase13_mode_policy.py::test_audit_failure_does_not_advance_checkpoint",
+            "cases": 1,
+            "passed": true
+          },
+          {
+            "nodeid": "tests/test_phase13_mode_policy.py::test_request_configuration_and_storage_drift_fail_closed",
+            "cases": 7,
+            "passed": true
+          }
+        ],
+        "residual_risk": "No host-administrator protection, distributed live switching or customer shadow-pilot evidence."
+      }
+    ],
+    "full_problem_verified": false,
+    "staging_verified": false,
+    "junit_sha256": "7ce91c5099ba1248584b3568f4186a6b47dba7f3421df37c441f1b1b1d68ed78",
+    "manifest_sha256": "153a570121be13602c1b6e90294926b265e535eb81820387993377f3f3227555",
+    "source_sha256": {
+      "interceptor/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "interceptor/action_policy.py": "d7d61440b6554112d7c2eebbe520e78b513e59ab45c2f5a56ba0023ade42f63f",
+      "interceptor/adapter_security.py": "0dedafc4f54be8f52cef419673272a48f3c8aad0ad82a00c706e3e32da90dfc7",
+      "interceptor/admin.py": "1bcacee57689fc3e6d4494ecd9d7c84fc7ea46f60483bf8f4a09810ea70d781e",
+      "interceptor/app.py": "e7ff712eb6a20f5cf36af399303e62d577630336de6bbed799f3edb1059806ed",
+      "interceptor/approvals.py": "6510a3c38db73733a360f7f863922bd44874809c3e65b2bd13bc3fd4e9e997db",
+      "interceptor/audit.py": "facff4fac890a0a5bc314e81410aeb06b06dadd183952000406588a157215aa1",
+      "interceptor/audit_governance.py": "8df40363ff2b649871422ddb7497aa3f56425621583b7b5d6ab9db748cf3c8ab",
+      "interceptor/auth.py": "cfa4ee09cbcc5b479794b9ae6b2bc1d8aa254c5c2a1712ce624231e72e10e992",
+      "interceptor/call_graph.py": "ca8354b6ca8d087e38032ff9d58065b1f06b1c1cb1e3451373a282a69a28b02e",
+      "interceptor/cli.py": "35a6f6c99300e2d0702346ef1c7f4f8a7ac51379940e9fbca354d3d31f311745",
+      "interceptor/config.py": "008d153f8c165583aa7616ff3e4bc77112f1b91875c9ea71c4779c8a2b3618c0",
+      "interceptor/coverage.py": "b6c820dcd05919fec0e3db1f66b1b279584436918f7e2c90405d8acfabad485c",
+      "interceptor/delegation.py": "4289605fddda9e1dcfca46e847ac2882a5947ba34a86d1c7f73752fb3b725df0",
+      "interceptor/durable_state.py": "b047b7a7e3d060d56bd8caf546f404f49284a7f88de681283c65f14380ac2eaa",
+      "interceptor/egress_guard.py": "331ed52815351efc552a1ee892e5fac24ea18c30b28884d5679907949d7a30af",
+      "interceptor/fleet.py": "be5dcc451fb579220f1eb3fa519c489b5a527a52571fc057b7501efdc674f501",
+      "interceptor/github_adapter.py": "c08905b306e0d3c592b1815ee70c748bab80c88f744147ee4e45e1c32a6f36e4",
+      "interceptor/identity_registry.py": "9f398b6c53fac1b3873f8fc86a9e499cb32683ad0aea21327e73704d26949ba9",
+      "interceptor/input_schema.py": "b4dbe20eae9021ed8d98b1b3466323ae7299d489ed52eff3b00ee354b44c28ae",
+      "interceptor/inventory.py": "164f6711e993159d00d4d93345f0bc0e572b55e7a899023219daf73cbe9a69c8",
+      "interceptor/kms.py": "aab4f592e5084954ac70ec21c728d9e051010fa9f9d5c6e431964904a25cd483",
+      "interceptor/mcp_transport.py": "f1d9d1bc9a32b80e678278d3372982348a471575e790e7797e30b85163483466",
+      "interceptor/mediation.py": "a8b5e7f740674b59df5c41b226d4bf3e511529079db83f75ecfa5c96df7605bc",
+      "interceptor/metrics.py": "25cce2cd5f831811b5638f71d08e65b510d83d2d350c0b9da69e382584914850",
+      "interceptor/mode_policy.py": "52e9096f2f1a2b72c6f249c070954555d42d673986f74e2e73142733678268af",
+      "interceptor/oauth_resource.py": "e6a875e0fef31d0a09927c9051fd1839cd2d07fd0465bc62b2cb74dab4a1a514",
+      "interceptor/outcomes.py": "213de2c10692e4c9a7d15ae5cbc868fd53d210ec883c3678ea3408fb686f2cfa",
+      "interceptor/output_provenance.py": "0d12ef5e8a483b6049baf0a24ff4919cc410ef445f8c24708a8134d9e6f678c0",
+      "interceptor/pdf_worker.py": "601fafb2ebad2f501c1c09169c678f326531efd0c79f9c1e70651ebd084a11c8",
+      "interceptor/pinned_https.py": "850d40022836e6d069f0fa0d0020ac05d6435fe45a753a05f380f4d09c416667",
+      "interceptor/provider_receipts.py": "2373b88bdc5c4ae763caf8031c26dd2701cb42102ab67b7e8fbefe62a7232c7a",
+      "interceptor/proxy.py": "bc35d0cfdd8717dc1f938b3cbadacca638b785ac5e82fc42ac13a99bb8b30ba7",
+      "interceptor/rate_limiter.py": "3726aa72b1e26e5b7967fea7a65b3e0f83c38e6e29de5a354b556eb4c86c444b",
+      "interceptor/rbac.py": "e91a305b7577af7281dfae5a5ab9bac723e0b79645f2c89beff03d24c72e16b9",
+      "interceptor/recovery.py": "45a968cc1830eadbc69e500edad2b62a54f7a907cd8f2efe2a893d08c9cfca74",
+      "interceptor/runtime_admin.py": "48f8d79b0eca796e1bdfc122dc85dd1152d58311b2c4725071348161e21d27a8",
+      "interceptor/runtime_security.py": "ce1423e43d51d4ea91b7e42b7be31c3b3ecc96d4a9379cf6e82c65c319fb3a28",
+      "interceptor/safe_fetch.py": "249dfc70410aec97ed5f8d0d89d4f24e71bc13035b979929eb2cae74b6d12fc8",
+      "interceptor/schema_lock.py": "5743111a0bc8bec0a6c0ae433f787073e5b784ab50950a876d36ad436ed3d86f",
+      "interceptor/security_storage.py": "8f1ce692126f8f1dd60b87b252e2902e31b706b979e97e35040b9fd709f2dbde",
+      "interceptor/signed_policy.py": "24c0b274634ff17ec12f7158758d5bfbe1922202ed6912034c8e80305788650a",
+      "interceptor/supply_chain.py": "d40939eb3ebe27a26df9574c54e3ae4bbee2c05bce5d1a97265f1efa20f358ed",
+      "interceptor/taint.py": "e90eaf07d2f8c3a6875993fa5e481225d3d46d598383b893e71dede8151e3a5f",
+      "interceptor/threat_model.py": "906f0521603b6e1fd083a79d74f3d54fb1a85cf95fea633f25b82429d6f3a2ae",
+      "mesh/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "mesh/semantic_waf.py": "9d04216916b83374ab71785ab9d3ff119ac60629b6d5b18743f2ee2650911b14",
+      "mesh/sidecar.py": "fa06177fd5cdc8bddcfd3c7befc8823d99da5e183a81f676bdf90dc3e93a49d4",
+      "tests/test_beta_gates.py": "ccf6380a23d00e072e66e9dbbb85c17131fac0b6913c6fd2993580b7cf33eec5",
+      "tests/test_github_adapter.py": "87a10520b59f985b4fbdeef427fe08a74a16e9fc08118834343fa74f9101e517",
+      "tests/test_phase07_delegated_identities.py": "0bbdb971b43204a697142c8cd32b0e22eee28845e7a8af37f0089c83dcbec7f4",
+      "tests/test_phase08_ssrf_tool_output.py": "37710beaef40a83116fc604c0dbdf16e0ecd82e1c7cc682bc1a4f050122f2261",
+      "tests/test_phase09_dns_rebinding.py": "f0c8aa290d453ed9b728258437f38ca01466df2f777a8614ec602b3e547fb209",
+      "tests/test_phase11_mediation.py": "bdda6ff18e3bc9f2706addcfe8475b8e445b7531f4654595bd288e5b3f5708d9",
+      "tests/test_phase12_output_provenance.py": "1c53eb283edfd7497d043c7fe974b71746599fbf9d6569e27ca045dfd15c2397",
+      "tests/test_phase13_mode_policy.py": "6ea8ec3dad890f4d30b81c34f29c035ef96ad1eb44db5c46c2b0cdf3122fe0bb",
+      "tests/test_phase14_threat_model.py": "59e914fee708ebf79552c876efbd97b465f646034cea36bad38a95d1171cc242",
+      "tests/test_runtime_security.py": "b80aedf10d3b6a55737f55233193c823bafbc19accff6b3deb8d68fd7d022d46",
+      "tests/test_v6_hardening.py": "b6ef4f0fdc3496a32bb4cb8e7740985d49694735c18047dcdbad5b4092d6238a"
+    }
+  },
+  "risk_gate_initial_sha256": "1bce50ef966aa25a1b125a3562fd776352f4cbb317a936b96538a1a2df708562",
+  "browser": {
+    "status": "passed",
+    "execution": "headless Microsoft Edge with Playwright; all HTTP requests locally intercepted",
+    "checks": [
+      "approval",
+      "containment",
+      "delegation",
+      "inventory views",
+      "pagination",
+      "text-only hostile identifier rendering",
+      "in-flight inventory session clearing",
+      "memory-only token",
+      "CSP",
+      "mobile layout"
+    ],
+    "screenshots": {
+      ".staging-work/phase15-ui/desktop.png": "709fb2c21c063af5ea60e79ed90f8bea0bbad338cebcf581d10cf8b1de5e7ca6",
+      ".staging-work/phase15-ui/mobile.png": "1a51d267f30c6277f27403c32675049437c997bd54395b4c49c72394219e9e1c"
+    }
+  },
+  "official_mcp_sdk_real_loopback_passed": true,
+  "staging_run": false,
+  "aws_calls": false,
+  "production_deployed": false,
+  "other_products_accessed_or_modified": false,
+  "public_release": false,
+  "full_atlas_problems_verified": false,
+  "source_sha256": {
+    "interceptor/inventory.py": "164f6711e993159d00d4d93345f0bc0e572b55e7a899023219daf73cbe9a69c8",
+    "interceptor/threat_model.py": "906f0521603b6e1fd083a79d74f3d54fb1a85cf95fea633f25b82429d6f3a2ae",
+    "interceptor/proxy.py": "bc35d0cfdd8717dc1f938b3cbadacca638b785ac5e82fc42ac13a99bb8b30ba7",
+    "interceptor/app.py": "e7ff712eb6a20f5cf36af399303e62d577630336de6bbed799f3edb1059806ed",
+    "interceptor/runtime_admin.py": "48f8d79b0eca796e1bdfc122dc85dd1152d58311b2c4725071348161e21d27a8",
+    "interceptor/mode_policy.py": "52e9096f2f1a2b72c6f249c070954555d42d673986f74e2e73142733678268af",
+    "interceptor/assets/operator.html": "c52d09d3b767f4745bd697d8b26969d2503aaf5bef0b7b2015213095451a0eb8",
+    "tests/conftest.py": "311fa59d02a7ae5999cda471c7690a40ba3a3eb238f521db78a992dffe4c2e65",
+    "tests/test_phase14_threat_model.py": "59e914fee708ebf79552c876efbd97b465f646034cea36bad38a95d1171cc242",
+    "tests/test_phase15_inventory.py": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138",
+    "tests/fixtures/phase14_threat_model.json": "153a570121be13602c1b6e90294926b265e535eb81820387993377f3f3227555",
+    "scripts/verify_threat_model.py": "730f0c599bb239ffdb8dd5513eb091671dbea7b5e524d2912228ee9babcd9cfd",
+    "scripts/verify_operator_ui.cjs": "b55764729cc909936cc101bc1b764460b895c8531a992a9ab75dc5e3b9248cd0",
+    "release/environment.example": "52e5b041a9610fca51eda492d2d4684f4f4d4dbe43cb1917f7b78ec9585670af"
+  },
+  "runbook": "docs/PHASE14_15_RUNBOOK.md",
+  "verification": "docs/PHASE14_15_VERIFICATION.md",
+  "limitations": [
+    "No full transcript or shadow-agent discovery",
+    "No independent proof of provider completion from inventory",
+    "No automated inventory retention/deletion; capacity exhaustion blocks new observed requests",
+    "No staging or real customer acceptance; Phase 10 detection gate still fails; Phase 11 staging unverified"
+  ]
+}

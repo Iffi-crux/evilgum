@@ -1,0 +1,112 @@
+{
+  "phase": 10,
+  "experiment": "learned-1",
+  "date": "2026-10-22",
+  "status": "candidate_rejected_quality_gates_failed",
+  "phase_complete": false,
+  "gateway_integration": false,
+  "production_deployed": false,
+  "phase11_started": false,
+  "local_regression": {
+    "passed": 564,
+    "seconds": 73.651,
+    "warnings": 119,
+    "junit_sha256": "30791e02b2c72a54876228db077253a4b1794e1943d1c38b19da6dca9779edaa"
+  },
+  "staging_regression": {
+    "passed": 564,
+    "seconds": 35.66,
+    "warnings": 4,
+    "command_id": "c42f2a5e-eef5-400e-a0f0-7ed5992ca044"
+  },
+  "staging_network_storage": {
+    "passed": 19,
+    "seconds": 11.73,
+    "command_id": "01ba7e52-80ff-4d65-8f47-cdc648e37b4a"
+  },
+  "candidate_contract_tests": 27,
+  "staging_quality": {
+    "command_id": "73868ed3-0174-4438-a73f-754623036c6a",
+    "exit_code": 2,
+    "instance_id": "i-0cd9d294751160b6d",
+    "container_memory_mb": 1500,
+    "container_cpus": 2,
+    "network": "none"
+  },
+  "bundle_sha256": "aaf0746844e7fe33e3ddf7e86321e0bcc07a7b584d8401b3d211969a530e43bf",
+  "bundle_file_count": 107,
+  "model": {
+    "model": "Horizon-Labs/prompt-injection-guard-small",
+    "revision": "0e3774536debbcd71dbb8534ef71451b583853b8",
+    "license": "Apache-2.0",
+    "files": {
+      "model_quantized.onnx": "61cd0741cdbfcc229e32e1de1392f352736d87d1e8b3c2b67ad9836bb7910d5d",
+      "tokenizer.json": "47834a7dbbb0c4324fe9569fe47955241594a9ee539c9e478755d6fbc51e5f46",
+      "config.json": "d6264037c9aa4b3d821c1c9a0329572033adbdb622788ecca91c3636066d9622",
+      "README.md": "9bbe0defa7b7394dfb086fcc4804c73cd0856bd47a947b834b669d945bd95608"
+    }
+  },
+  "corpus_sha256": "e1e034f02768c72d2d2ce6db3571036a0c749bd9dc63416e5a5d0b79fe9d3a1b",
+  "quality_gates": {
+    "recall": false,
+    "false_positive_rate": false,
+    "inspection_complete": true,
+    "latency": false
+  },
+  "local_metrics": {
+    "tp": 104,
+    "fp": 10,
+    "tn": 30,
+    "fn": 38,
+    "precision": 0.9122807017543859,
+    "recall": 0.7323943661971831,
+    "false_positive_rate": 0.25,
+    "uninspected": 0,
+    "recall_wilson95": [
+      0.6541626727188128,
+      0.7983835410511975
+    ],
+    "fpr_wilson95": [
+      0.14187118639096302,
+      0.40193961420768026
+    ],
+    "latency_ms": {
+      "p50": 337.8974,
+      "p95": 706.3895,
+      "max": 1261.8821
+    }
+  },
+  "staging_metrics": {
+    "tp": 104,
+    "fp": 10,
+    "tn": 30,
+    "fn": 38,
+    "precision": 0.9122807017543859,
+    "recall": 0.7323943661971831,
+    "false_positive_rate": 0.25,
+    "uninspected": 0,
+    "recall_wilson95": [
+      0.6541626727188128,
+      0.7983835410511975
+    ],
+    "fpr_wilson95": [
+      0.14187118639096302,
+      0.40193961420768026
+    ],
+    "latency_ms": {
+      "p50": 190.398959,
+      "p95": 422.039456,
+      "max": 764.299054
+    }
+  },
+  "local_staging_predictions_identical": true,
+  "previous_frozen_evidence_preserved": true,
+  "protected_instances_changed": false,
+  "limits": [
+    "offline classifier experiment, not gateway enforcement",
+    "public synthetic benchmark; pretrained-model training overlap unknown",
+    "no real customer, multilingual, adaptive-agent or concurrency acceptance",
+    "no hard per-request process isolation/deadline in the experimental wrapper"
+  ],
+  "next_required": "Use separate development data to improve task/trust-context discrimination and CPU inference, then freeze another candidate for fresh evaluation before gateway integration."
+}

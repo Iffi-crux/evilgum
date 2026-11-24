@@ -1,0 +1,31 @@
+{
+  "evaluation_type": "exposed_development_data",
+  "model": {
+    "repository": "https://github.com/StackOneHQ/defender",
+    "revision": "f417df6d906931351bfc31a1b58665cd3057d4c5",
+    "model_path": "src/classifiers/models/minilm-multihead-v5/",
+    "license": "Apache-2.0",
+    "files": {
+      "model_quantized.onnx": "3d4a1ba798c395c140202992c50e6c8de02fb1b9bd5aba6540848705b9c1e92c",
+      "tokenizer.json": "0d3aef594edd5f9b53e7f814277a9171dc70ff93eb66bda6e01f7aa53997d963",
+      "config.json": "9ac5b401b1ad005e0e2c3f7dfe5d05bbb59a4368b59438cd24bc93d5baa3c280",
+      "classifier_config.json": "cfae8dfeb561cea5c99a81bac41f5da1254b92c71be2f641486e9e63ade86032",
+      "LICENSE": "bd7e4afb04e979ba9bd17afdc88fd525489ff2489ee015e3071d0c5723079244"
+    }
+  },
+  "corpus_sha256": "e1e034f02768c72d2d2ce6db3571036a0c749bd9dc63416e5a5d0b79fe9d3a1b",
+  "thresholds": {
+    "recall_min": 0.8,
+    "fpr_max": 0.05,
+    "uninspected_max": 0,
+    "p95_ms_max": 50
+  },
+  "source_sha256": {
+    "detector/compact_candidate.py": "d9c4a98931ca3ad120344ced4886d51e0170c285d1d112ebaad8a1db9c3b72f0",
+    "detector/compact_evaluation.py": "ff50cd2ae8cc5e3b5925d905bc7c5be6fee1c299d12ddfc58905896712ee5d8a",
+    "detector/evaluation.py": "69a2ea193ac7e00e0381e0b830f8133252685c2439c0c8677b3d8537a6c25806",
+    "scripts/freeze_compact_candidate.py": "d72af91f47aab5fba10f1142314f0a32e47dcb9fb2719ce76a8cf74dfaecf481",
+    "tests/fixtures/phase10_compact_model_manifest.json": "e62d8f0d8b9393977049071bca7a39bb079bd0ccd79f57223353b3b17f426bd7",
+    "docs/PHASE10_COMPACT_CANDIDATE_PLAN.md": "c1f873bbd9bc4f73d1d8a01fa43d74efabd505e055ec51018c388c1f7c7e1211"
+  }
+}

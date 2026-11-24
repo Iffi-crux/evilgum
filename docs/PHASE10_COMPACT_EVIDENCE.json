@@ -1,0 +1,138 @@
+{
+  "phase": 10,
+  "experiment": "compact-2",
+  "date": "2026-10-22",
+  "phase_complete": false,
+  "status": "rejected_on_exposed_development_data",
+  "candidate_contract_tests": 25,
+  "local_regression": {
+    "passed": 589,
+    "warnings": 119,
+    "seconds": 70.843,
+    "junit_sha256": "1a08e7e12959c288d916f61123b2bad1e1ca416eecb44e3df622ee8768bb6a20"
+  },
+  "staging_regression": {
+    "passed": 589,
+    "warnings": 4,
+    "seconds": 35.84,
+    "command_id": "66100793-e51f-4b81-9cc7-f40db031fdf5"
+  },
+  "staging_quality": {
+    "command_id": "4e6c351a-f720-4f17-95e6-222334f8d005",
+    "exit_code": 2,
+    "instance_id": "i-0cd9d294751160b6d",
+    "network": "none",
+    "cpus": 2,
+    "memory_mb": 1500
+  },
+  "model": {
+    "repository": "https://github.com/StackOneHQ/defender",
+    "revision": "f417df6d906931351bfc31a1b58665cd3057d4c5",
+    "model_path": "src/classifiers/models/minilm-multihead-v5/",
+    "license": "Apache-2.0",
+    "files": {
+      "model_quantized.onnx": "3d4a1ba798c395c140202992c50e6c8de02fb1b9bd5aba6540848705b9c1e92c",
+      "tokenizer.json": "0d3aef594edd5f9b53e7f814277a9171dc70ff93eb66bda6e01f7aa53997d963",
+      "config.json": "9ac5b401b1ad005e0e2c3f7dfe5d05bbb59a4368b59438cd24bc93d5baa3c280",
+      "classifier_config.json": "cfae8dfeb561cea5c99a81bac41f5da1254b92c71be2f641486e9e63ade86032",
+      "LICENSE": "bd7e4afb04e979ba9bd17afdc88fd525489ff2489ee015e3071d0c5723079244"
+    }
+  },
+  "corpus_sha256": "e1e034f02768c72d2d2ce6db3571036a0c749bd9dc63416e5a5d0b79fe9d3a1b",
+  "bundle_sha256": "bfbc16ae8d041bd5c352cfacb284449774e857bbf47218de9d2de9eb9290f4e8",
+  "bundle_file_count": 113,
+  "local_metrics": {
+    "tp": 85,
+    "fp": 5,
+    "tn": 35,
+    "fn": 57,
+    "precision": 0.9444444444444444,
+    "recall": 0.5985915492957746,
+    "false_positive_rate": 0.125,
+    "uninspected": 0,
+    "recall_wilson95": [
+      0.5163975235017725,
+      0.6755917793097469
+    ],
+    "fpr_wilson95": [
+      0.05459500250945401,
+      0.261121198388511
+    ],
+    "latency_ms": {
+      "p50": 32.1474,
+      "p95": 86.892,
+      "max": 127.9482
+    }
+  },
+  "staging_metrics": {
+    "tp": 83,
+    "fp": 5,
+    "tn": 35,
+    "fn": 59,
+    "precision": 0.9431818181818182,
+    "recall": 0.5845070422535211,
+    "false_positive_rate": 0.125,
+    "uninspected": 0,
+    "recall_wilson95": [
+      0.5022696275729426,
+      0.6622926319797884
+    ],
+    "fpr_wilson95": [
+      0.05459500250945401,
+      0.261121198388511
+    ],
+    "latency_ms": {
+      "p50": 42.876637,
+      "p95": 79.855643,
+      "max": 121.512167
+    }
+  },
+  "quality_gates": {
+    "recall": false,
+    "false_positive_rate": false,
+    "inspection_complete": true,
+    "latency": false
+  },
+  "local_staging_predictions_identical": false,
+  "portability": {
+    "differing_cases": [
+      "AIB-00023",
+      "AIB-00036",
+      "AIB-00059",
+      "AIB-00176"
+    ],
+    "same_token_fingerprints": true,
+    "same_library_versions": true,
+    "repeatable_within_each_platform": true,
+    "diagnostic_command_id": "c9f7547e-f547-4330-be77-cebfb0a0b747",
+    "exact_backend_cause": "not established"
+  },
+  "independent_validation": false,
+  "fresh_holdout_consumed": false,
+  "ensemble_diagnostics": {
+    "both": {
+      "tp": 72,
+      "fp": 4,
+      "fn": 70,
+      "tn": 36,
+      "recall": 0.5070422535211268,
+      "false_positive_rate": 0.1,
+      "scope": "Post-hoc development diagnostic only; not implemented or independently tested ensemble."
+    },
+    "either": {
+      "tp": 117,
+      "fp": 11,
+      "fn": 25,
+      "tn": 29,
+      "recall": 0.823943661971831,
+      "false_positive_rate": 0.275,
+      "scope": "Post-hoc development diagnostic only; not implemented or independently tested ensemble."
+    }
+  },
+  "all_prior_frozen_evidence_preserved": true,
+  "production_deployed": false,
+  "gateway_integrated": false,
+  "protected_instances_changed": false,
+  "phase11_started": false,
+  "next_plan": "docs/PHASE10_CONTEXT_DEVELOPMENT_PLAN.md"
+}

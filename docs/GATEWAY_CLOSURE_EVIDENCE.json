@@ -1,0 +1,46 @@
+{
+  "date": "2026-10-18",
+  "instance": "i-0cd9d294751160b6d",
+  "region": "eu-north-1",
+  "local_regression": {
+    "passed": 346,
+    "warnings": 3,
+    "seconds": 53.82
+  },
+  "staging": {
+    "regression": {
+      "command_id": "36047b0a-b17d-429c-bd62-96e94252c838",
+      "status": "Success",
+      "result": "\nstatus: done\ntests.tar.gz: OK\n........................................................................ [ 20%]\n........................................................................ [ 41%]\n........................................................................ [ 62%]\n........................................................................ [ 83%]\n..........................................................               [100%]\n=============================== warnings summary ===============================\n../usr/local/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /usr/local/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\ntests/test_mcp_transport.py::test_official_sdk_discovery_calls_denials_and_reconnect\n  /usr/local/lib/python3.12/site-packages/pydantic_settings/sources/utils.py:51: IncompleteFieldDefinitionWarning: Field 'lifespan' has an incomplete definition: its annotation contains an unresolved forward reference, so settings sources may fail to correctly resolve its value. Call `model_rebuild()` on the model where the field is defined, once all the referenced types are defined.\n    warnings.warn(  # noqa: B028  (called from many sources at differing depths, so no stacklevel is correct)\n\ntests/test_v6_enterprise.py::test_auth04_alg_confusion_rejected\ntests/test_v6_hardening.py::test_ag01_forged_legacy_secret_rejected\n  /usr/local/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 15 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n    return self._jws.encode(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n346 passed, 4 warnings in 26.11s\n",
+      "evidence_sha256": "4904eea4101ae2f6077e27e80dd69b25cdb2e4c1e08c0b12aeb4acbbb36eb661"
+    },
+    "boundaries": {
+      "command_id": "6ad4e018-2971-4361-9907-4771aa4c5aad",
+      "status": "Success",
+      "result": ".....                                                                    [100%]\n=============================== warnings summary ===============================\n../usr/local/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /usr/local/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 warning in 5.60s\n",
+      "evidence_sha256": "c2b483dca977e74892d8df9f34c85fbb17a07021ce61acd65ccc15743ce3d019"
+    },
+    "soak": {
+      "command_id": "626431f0-6e93-4e81-937c-5f4173c57b01",
+      "status": "Success",
+      "result": "\nREAL_SERVICES_SOAK={\"requests\": 301, \"baseline_requests\": 300, \"seconds\": 180.00065370200173, \"concurrent_clients\": 10, \"allowed_effects\": 150, \"denied_effects\": 0, \"revoked_agent_effects\": 0, \"audit_chain_verified\": true, \"p95_seconds\": 0.8159876319987234, \"max_seconds\": 0.8729245879949303, \"scope\": \"single worker; real Redis/audit/TCP; synthetic destination in separate process; no external customer/provider traffic\"}\n.\n=============================== warnings summary ===============================\n../usr/local/lib/python3.12/site-packages/fastapi/testclient.py:1\n  /usr/local/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 181.12s (0:03:01)\n",
+      "evidence_sha256": "e09d3f50ebac021a83cd937af0b1272ef1434ead2515dcf51180a3c4aac74c00"
+    }
+  },
+  "real_services_baseline": {
+    "requests": 301,
+    "baseline_requests": 300,
+    "seconds": 180.00065370200173,
+    "concurrent_clients": 10,
+    "allowed_effects": 150,
+    "denied_effects": 0,
+    "revoked_agent_effects": 0,
+    "audit_chain_verified": true,
+    "p95_seconds": 0.8159876319987234,
+    "max_seconds": 0.8729245879949303,
+    "scope": "single worker; real Redis/audit/TCP; synthetic destination in separate process; no external customer/provider traffic"
+  },
+  "production_deployed": false,
+  "full_enterprise_acceptance": false,
+  "protected_instance_describe_comparison": "identical"
+}

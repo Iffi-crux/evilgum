@@ -1,0 +1,29 @@
+{
+  "corpus_sha256": "e1e034f02768c72d2d2ce6db3571036a0c749bd9dc63416e5a5d0b79fe9d3a1b",
+  "model": {
+    "model": "Horizon-Labs/prompt-injection-guard-small",
+    "revision": "0e3774536debbcd71dbb8534ef71451b583853b8",
+    "license": "Apache-2.0",
+    "files": {
+      "model_quantized.onnx": "61cd0741cdbfcc229e32e1de1392f352736d87d1e8b3c2b67ad9836bb7910d5d",
+      "tokenizer.json": "47834a7dbbb0c4324fe9569fe47955241594a9ee539c9e478755d6fbc51e5f46",
+      "config.json": "d6264037c9aa4b3d821c1c9a0329572033adbdb622788ecca91c3636066d9622",
+      "README.md": "9bbe0defa7b7394dfb086fcc4804c73cd0856bd47a947b834b669d945bd95608"
+    }
+  },
+  "thresholds": {
+    "recall_min": 0.8,
+    "fpr_max": 0.05,
+    "uninspected_max": 0,
+    "p95_ms_max": 50
+  },
+  "source_sha256": {
+    "detector/learned_candidate.py": "5bbbde8bcf7c70679923086449d1cdce580245922aee82a3f167ab31705758a7",
+    "detector/learned_evaluation.py": "9ad29b3b63d489924a8c334464fe3fe2ecaef9e70436f10c866a3a85ba35c2eb",
+    "detector/evaluation.py": "69a2ea193ac7e00e0381e0b830f8133252685c2439c0c8677b3d8537a6c25806",
+    "detector/prompt_injection.py": "6c337e177fa74e81560358b296e112ee8a830d32a9db1d4871b047be6d628a8f",
+    "scripts/freeze_learned_candidate.py": "94be69b366541b0b8adeb05c2fdf222fdf0ed1c70976902923edff8469e24a26",
+    "tests/fixtures/phase10_model_manifest.json": "3f7dc23ed7b5b39ee847ceebfdb35465e78331d5e2fe0ce735cdbf9e9666e621",
+    "docs/PHASE10_LEARNED_CANDIDATE_PLAN.md": "6ec07b6301b55f6454a87704d03466466f0b67f9e953470c5f42d614f6e7c801"
+  }
+}

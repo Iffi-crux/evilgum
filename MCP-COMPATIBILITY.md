@@ -1,62 +1,79 @@
-# MCP compatibility: first verified configuration
+# MCP compatibility matrix
 
-Verified locally on 2026-09-21 with Python 3.12 and official MCP Python SDK **1.26.0** at both ends of a real loopback HTTP connection.
+EvilGum implements a deliberately bounded, tools-only HTTP profile. It
+does not advertise protocol features it cannot inspect and enforce.
 
-| Component | Supported configuration |
+## Client and upstream matrix
+
+| Boundary | 2025-11-25 | 2026-07-28 |
+|---|---|---|
+| Client to EvilGum | Supported | Supported |
+| EvilGum to upstream | Supported | Supported with `MCP_UPSTREAM_PROTOCOL_VERSION=2026-07-28` |
+| Same-version traffic | Validated and forwarded | Validated and forwarded |
+| Cross-version traffic | Legacy handshake is terminated locally when needed; tools traffic is translated | Per-request metadata and result metadata are added or removed only at the gateway boundary |
+
+The default upstream version remains `2025-11-25` for compatibility. Startup
+fails if `MCP_UPSTREAM_PROTOCOL_VERSION` contains any other version. Unsupported
+client versions return HTTP 400 with JSON-RPC error `-32022` and the explicit
+supported-version list.
+
+## Supported surface
+
+| Protocol | Methods |
 |---|---|
-| Gateway endpoint | `POST /mcp` |
-| Protocol revision | `2025-11-25` only |
-| Upstream | Streamable HTTP, stateless, JSON responses |
-| Official Python server settings | `FastMCP(..., stateless_http=True, json_response=True)` |
-| Methods | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` |
-| Identity | Signed gateway Bearer JWT; existing tenant/role rules apply |
-| Client capabilities | Empty capability object; no server-to-client requests |
-| GET / DELETE | Authenticated, returns 405; no standalone event stream/session termination |
-| Legacy endpoint | `/rpc` is disabled in production; development adapter is outside this verified MCP profile |
+| 2025-11-25 | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` |
+| 2026-07-28 | `server/discover`, `ping`, `tools/list`, `tools/call` |
 
-This is a scoped compatibility result, not certification for every MCP host. Claude Desktop, Cursor, other SDKs, stdio, stateful upstreams, SSE, resumable streams, cancellation, sampling, elicitation, tasks and protocol revision 2026-07-28 are not verified/supported by this profile. Unsupported streaming/session traffic fails closed; it is not passed through uninspected.
+Modern requests must carry matching `MCP-Protocol-Version` and
+`params._meta[io.modelcontextprotocol/protocolVersion]` values, a per-request
+client-capabilities object, and a string or integer request ID. Discovery is
+answered by EvilGum and advertises only the tools capability. Modern
+`tools/list` results use private, zero-duration caching when adapted from a
+legacy upstream. Authorization headers, origins, session IDs and client
+credentials are never forwarded.
 
-## Repeat the verification
+For a stateless upstream, a finite SSE response containing one completed JSON-RPC
+message is buffered within the configured response-size and deadline limits,
+decoded and passed through the same policy and output checks as a JSON response.
+The client-facing response remains JSON; upstream notifications, server-initiated
+requests, multi-message streams and resumption are not supported. This bounded
+SSE subset was deployed on 10 November 2026 and tested with the official Python
+SDK against a stateless SSE upstream. A specific customer's server still requires
+its own acceptance test.
 
-From the core repository, in a virtual environment:
+Batches, stateful sessions, replay cursors, tasks, resources,
+prompts, sampling, elicitation, input-required continuations, server-initiated
+requests, cancellation and arbitrary methods are outside this security profile
+and fail closed. `/rpc` is a development compatibility endpoint and is disabled
+in production.
 
-```sh
-python -m pip install -e ".[dev,integration]"
-python -m pytest tests/test_mcp_transport.py tests/test_mcp_boundary.py -q
-python -m pytest -q
-```
+## Tool-schema profile
 
-The integration extra pins the official SDK and its SSE helper used by the test server. This is not a full transitive dependency lock; reproducible clean installation remains a separate launch gate.
+Input and optional output schemas are evaluated as JSON Schema draft 2020-12.
+EvilGum supports a bounded offline subset: type/enum/const, object properties
+and required/additionalProperties, numeric and string bounds, array bounds and
+items/prefixItems, property bounds, `allOf`/`anyOf`/`oneOf`/`not`, and
+`if`/`then`/`else`. External references, regex patterns, formats and unknown
+keywords are rejected rather than silently weakened.
 
-The tests start two real HTTP servers on OS-assigned loopback ports and stop them afterwards. Redis and role storage are test fixtures. No real files, shell commands, outgoing sink requests, external services, customer data or production credentials are used by the test tools.
+The schema pin covers tool name, description, input schema, output schema and
+annotations. Any change quarantines the tool. Calls must match the reviewed
+input schema. When a reviewed output schema exists, the upstream must return
+matching `structuredContent`; missing or invalid structured output is blocked
+before it reaches the client.
 
-Verified: initialization, matching protocol headers, empty 202 notification acknowledgement, filtered discovery, allowed execution, schema approval before first call, RBAC denial, taint denial, and a fresh connection. No gateway Bearer token is forwarded upstream. Reconnection here means a new stateless client connection, not event replay. JWT session claims still scope taint/rate state; reconnecting does not clear that state.
+## Verification status
 
-Negative tests cover invalid Origins, unsupported methods/versions/session headers, batch bodies, malformed envelopes, unexpected response IDs, invalid JSON, HTTP failures, redirects, response size limits, timeouts and SSE rejection. Upstream transport failures return sanitized HTTP 502 responses; policy denials retain the requested JSON-RPC ID.
+- The official MCP Python SDK 1.26.0 exercises the complete 2025-11-25
+  initialize/list/call flow over actual loopback TCP.
+- Phase 5 wire-level tests exercise 2026-07-28 discovery, required metadata,
+  version errors, both bridge directions, malformed results and output schemas.
+- The complete local and isolated Linux staging suites are recorded in
+  `docs/PHASE05_COMPATIBILITY_VERIFICATION.md`.
 
-## Connect to a configured gateway
+This is compatibility evidence for the matrix above, not general MCP
+certification. Named desktop hosts, stdio transports and real third-party
+2026-07-28 clients require separate acceptance tests when those clients expose
+the released protocol.
 
-1. Configure `UPSTREAM_MCP_URL` to the actual upstream MCP endpoint, with stateless JSON mode enabled. Keep upstream TLS verification and the existing production identity settings enabled.
-2. Install reviewed schema hashes in `mcp-lock.json`. Keep schema enforcement on and learning off. Grant the caller's tools using the tenant-scoped admin API.
-3. Set `GATEWAY_TOKEN` in your local environment to a signed JWT with the intended tenant, subject and session. Do not put tokens in URLs or command arguments.
-4. Run the discovery-only smoke client:
-
-```sh
-python examples/mcp_smoke_client.py --url https://your-gateway.example/mcp
-```
-
-The script initializes and lists permitted tools; it executes no tools. This command assumes a configured gateway already exists. It does not deploy one or fix the remaining container storage prerequisites.
-
-The endpoint requires `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialization must request version 2025-11-25; later requests must include `MCP-Protocol-Version: 2025-11-25`. The pinned official client supplies these headers.
-
-`MCP_ALLOWED_ORIGINS` is an optional comma-separated list of exact browser origins (scheme, host and port). The default rejects every request carrying an Origin header; native clients without that header can authenticate normally. This does not enable browser CORS support.
-
-`MCP_MAX_RESPONSE_BYTES` defaults to 1 MiB of decoded response data; `MCP_UPSTREAM_TIMEOUT_SECONDS` defaults to a 30-second total exchange deadline. SSE responses are rejected before their bodies are consumed. Caller session IDs, replay cursors, Origins and authorization headers are not copied to the upstream request. Existing configured upstream mTLS is the upstream identity mechanism.
-
-## Release status
-
-Core suite: **153 passed, 1 expected failure**. Transport subset: **34 passed**. The expected failure is the pre-existing re-encoded-data bypass in optional value tracking, not a transport failure. SDK/Pydantic settings emits a warning in the test environment; no test fails because of it.
-
-Production storage/restart/backup validation and reproducible installation are still open. Do not turn this local compatibility result into a general availability claim.
-
-Sources: [MCP 2025-11-25 transport specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-11-25/basic/transports.mdx), [official Python SDK v1.26.0](https://github.com/modelcontextprotocol/python-sdk/tree/v1.26.0).
+Official references: [MCP versioning](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/basic/versioning.mdx), [2026-07-28 schema](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2026-07-28/schema.json), and [MCP conformance](https://github.com/modelcontextprotocol/conformance/blob/main/README.md).

@@ -23,6 +23,7 @@ import json
 import re
 import urllib.parse
 from typing import Any, Optional, Protocol
+from detector.prompt_injection import PromptInjectionDetector
 
 
 # ----------------------------------------------------------------------------
@@ -181,12 +182,14 @@ class SemanticWaf:
         self.max_bytes = max_bytes
         self.dlp_enabled = dlp_enabled
         self.fail_closed = fail_closed
+        self.prompt_detector = PromptInjectionDetector(max_bytes=min(max_bytes,200_000))
 
     # ---- INGRESS (agent -> tool): detection only, no mutation ----
     def inspect_ingress(self, arguments: Any) -> Optional[str]:
+        verdict = self.prompt_detector.inspect(arguments)
+        if verdict.status != 'no_match':
+            return f"WAF block: prompt_{verdict.status}:{verdict.reason}"
         view = RecursiveDecoder.detection_view(arguments)
-        if len(view) > self.max_bytes:
-            view = view[: self.max_bytes]  # bound heavy scanning, still scan the head
         for pat in self.MALICIOUS:
             if pat.search(view):
                 return f"WAF block: matches '{pat.pattern}'"
@@ -196,6 +199,20 @@ class SemanticWaf:
     def scan_egress(self, response: dict) -> dict:
         if "result" not in response:
             return response
+        def withheld(reason):
+            return {"jsonrpc":"2.0","id":response.get("id"),"error":{
+                "code":-32006,"message":f"Response withheld: {reason}."}}
+        verdict=self.prompt_detector.inspect(response['result'])
+        if verdict.status=='uninspected':
+            return withheld('prompt inspection incomplete')
+        def unsafe_key(value):
+            if isinstance(value,dict):
+                return any(self.prompt_detector.inspect(key).status!='no_match' or unsafe_key(child)
+                           for key,child in value.items())
+            if isinstance(value,list): return any(unsafe_key(child) for child in value)
+            return False
+        if unsafe_key(response['result']):
+            return withheld('prompt inspection refused response structure')
         try:
             text = json.dumps(response["result"])
         except (TypeError, ValueError):
@@ -228,4 +245,23 @@ class SemanticWaf:
                 response["result"] = json.loads(redacted)
             except (TypeError, ValueError):
                 response["result"] = {"redacted": True, "content": redacted}
+        # Existing literal marker redactions retain their compatible shape.
+        # New or encoded matches quarantine the complete affected string rather
+        # than forwarding its decoded instructions. Scanning never makes a
+        # no-match result trusted; the gateway retains source taint separately.
+        def scrub(value):
+            if isinstance(value,str):
+                result=self.prompt_detector.inspect(value)
+                if result.status=='uninspected': raise ValueError('inspection incomplete')
+                return '[REDACTED:INJECTION]' if result.status=='match' else value
+            if isinstance(value,list): return [scrub(child) for child in value]
+            if isinstance(value,dict):
+                if any(self.prompt_detector.inspect(key).status!='no_match' for key in value):
+                    raise ValueError('unsafe response key')
+                return {key:scrub(child) for key,child in value.items()}
+            return value
+        try:
+            response['result']=scrub(response['result'])
+        except ValueError:
+            return withheld('prompt inspection refused response structure')
         return response

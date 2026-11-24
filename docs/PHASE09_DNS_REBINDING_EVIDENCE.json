@@ -1,0 +1,76 @@
+{
+  "phase": 9,
+  "atlas_record": "MCP-010",
+  "date": "2026-10-21",
+  "status": "verified_for_supported_python_https_dispatch_boundary",
+  "focused_tests": 48,
+  "combined_boundary_tests": 97,
+  "local_regression": {
+    "tests": 497,
+    "warnings": 119,
+    "duration_seconds": 37.35
+  },
+  "staging": {
+    "instance_id": "i-0cd9d294751160b6d",
+    "ssm_command_id": "a59bffcd-1306-4170-8d2b-9eae7026536e",
+    "bundle_sha256": "3991a8e0c94c86bb86626df89b56bed5f3f363dc77cb7eedc58006b150e4878e",
+    "bundle_files": 94,
+    "tests": 497,
+    "warnings": 4,
+    "duration_seconds": 35.6
+  },
+  "real_network_boundary": {
+    "ssm_command_id": "d7f7d711-69e4-4ccc-af7a-ac544fb75d84",
+    "tests": 19,
+    "warnings": 1,
+    "duration_seconds": 12.26,
+    "network": "none",
+    "real_system_resolver_tcp_tls": true,
+    "ipv4_ipv6_and_dual_stack": true,
+    "forbidden_loopback_connections": 0
+  },
+  "properties_verified": [
+    "all resolver answers checked and canonicalized, mixed unsafe sets denied",
+    "special-use and translated addresses denied consistently across supported runtime versions",
+    "credential-free canonical HTTPS authority and allowed ports before resolution",
+    "expired or altered lease and changed DNS denied before TCP",
+    "numeric pinned connection, peer check, verified TLS hostname, no fallback",
+    "DNS change after final check cannot redirect numeric socket",
+    "real gateway IPv4/IPv6 fetch succeeds and rebinding fails before upstream effects",
+    "real alternate numeric loopback resolution denied",
+    "existing redirect, content, Redis durability and outage checks pass"
+  ],
+  "limits": [
+    "customer host allowlist, topology and actual provider workflow remain deployment acceptance",
+    "external MCP servers, Node transports and direct paths are not secured by this change",
+    "DNS changes use the real system resolver and container hosts file, not authoritative DNS servers",
+    "synchronous DNS cannot be forcibly interrupted; expired results are rejected on return",
+    "conservative special-purpose exclusions and no address fallback can reject otherwise reachable services"
+  ],
+  "source_sha256": {
+    "interceptor/adapter_security.py": "0dedafc4f54be8f52cef419673272a48f3c8aad0ad82a00c706e3e32da90dfc7",
+    "interceptor/pinned_https.py": "850d40022836e6d069f0fa0d0020ac05d6435fe45a753a05f380f4d09c416667",
+    "tests/test_phase09_dns_rebinding.py": "f0c8aa290d453ed9b728258437f38ca01466df2f777a8614ec602b3e547fb209",
+    "staging/boundary_checks.py": "7e5dd1767d0244a5feca0dcd6c347d71a3814fb11a7c0277ba0b06be2e768691",
+    "staging/dns_boundary_checks.py": "aab9f873c52863a61f09c8bd29ecef874fedae0a955f1875d811e0e604d9fd2e",
+    "staging/run_dns_boundary.sh": "a836ba47c860ca58eaf279d23ef3a0ab5d5eb653b7d5d28f413da6b882c7919c",
+    "staging/dispatch.py": "5d19857d8f3f020b196a9b912ec1436ce282e7cf2e6659924d69a53b3b0c2cce"
+  },
+  "protected_instances_changed": false,
+  "protected_instances_state": "running before and after",
+  "protected_metadata_comparison": [
+    "State",
+    "ImageId",
+    "InstanceType",
+    "PublicIpAddress",
+    "PrivateIpAddress",
+    "SecurityGroups",
+    "BlockDeviceMappings",
+    "IamInstanceProfile",
+    "Tags",
+    "SubnetId",
+    "VpcId"
+  ],
+  "production_deployed": false,
+  "next_phase": 10
+}

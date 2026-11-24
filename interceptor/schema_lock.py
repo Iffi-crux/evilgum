@@ -32,6 +32,13 @@ def compute_hash(tool: Dict[str, Any]) -> str:
         "description": tool.get("description"),
         "inputSchema": tool.get("inputSchema", tool.get("input_schema")),
     }
+    # Preserve existing approved pins when these optional modern fields are
+    # absent. Once either field is advertised, it becomes part of the signed
+    # security surface and any later addition/removal/change is drift.
+    if "outputSchema" in tool or "output_schema" in tool:
+        surface["outputSchema"] = tool.get("outputSchema", tool.get("output_schema"))
+    if "annotations" in tool:
+        surface["annotations"] = tool.get("annotations")
     canonical = json.dumps(surface, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -51,6 +58,8 @@ class SchemaLock:
         self.verified: set[str] = set()
         self.quarantined: set[str] = set()
         self.durable_state = None
+        self.input_validators = {}
+        self.output_validators = {}
 
     def bind_state(self, state):
         self.durable_state = state
@@ -61,6 +70,26 @@ class SchemaLock:
             return Verdict(False, f"tool '{name}' is quarantined; operator review and restart required")
         if self.enforce and (name not in self.locks or name not in self.verified):
             return Verdict(False, f"tool '{name}' requires an approved pin and a matching tools/list observation")
+        return Verdict(True)
+
+    def check_arguments(self, name: str, arguments: Any) -> Verdict:
+        from interceptor.input_schema import accepts
+        validator = self.input_validators.get(name)
+        if validator is None:
+            return Verdict(not self.enforce, "Reviewed input schema unavailable")
+        if not accepts(validator, arguments):
+            return Verdict(False, "Arguments do not satisfy the reviewed input schema")
+        return Verdict(True)
+
+    def check_output(self, name: str, result: Any) -> Verdict:
+        from interceptor.input_schema import accepts
+        validator = self.output_validators.get(name)
+        if validator is None:
+            return Verdict(True)
+        if not isinstance(result, dict) or "structuredContent" not in result:
+            return Verdict(False, "Structured output required by the reviewed output schema")
+        if not accepts(validator, result["structuredContent"]):
+            return Verdict(False, "Tool output does not satisfy the reviewed output schema")
         return Verdict(True)
 
     @classmethod
@@ -83,22 +112,46 @@ class SchemaLock:
         computed = compute_hash(tool)
         expected = self.locks.get(name)
 
+        if expected is not None and computed != expected:
+            self.quarantined.add(name)
+            self.verified.discard(name)
+            self.input_validators.pop(name, None)
+            self.output_validators.pop(name, None)
+            if self.durable_state is not None:
+                self.durable_state.quarantine(name)
+            return Verdict(ok=False, reason=f"schema drift on '{name}'")
+
+        # Cache only successfully observed, supported schemas. Never weaken a
+        # constraint for compatibility and never resolve external references.
+        try:
+            from interceptor.input_schema import compile_input_schema
+            validator = compile_input_schema(tool.get('inputSchema', tool.get('input_schema', {})))
+            output_schema = tool.get('outputSchema', tool.get('output_schema'))
+            output_validator = compile_input_schema(output_schema) if output_schema is not None else None
+        except Exception:
+            self.input_validators.pop(name, None)
+            self.output_validators.pop(name, None)
+            self.verified.discard(name)
+            return Verdict(False, "Unsupported or invalid input schema; tool unavailable")
+
         if expected is None:
             if self.learn:
                 self.locks[name] = computed
                 self.verified.add(name)
+                self.input_validators[name] = validator
+                if output_validator is not None:
+                    self.output_validators[name] = output_validator
                 return Verdict(ok=True, newly_pinned=True)
             if self.enforce:
                 return Verdict(ok=False, reason=f"tool '{name}' is not pinned in the schema lock")
             return Verdict(ok=True)
 
-        if computed != expected:
-            self.quarantined.add(name)
-            self.verified.discard(name)
-            if self.durable_state is not None:
-                self.durable_state.quarantine(name)
-            return Verdict(ok=False, reason=f"schema drift on '{name}' (expected {expected[:12]}…, got {computed[:12]}…)")
         self.verified.add(name)
+        self.input_validators[name] = validator
+        if output_validator is not None:
+            self.output_validators[name] = output_validator
+        else:
+            self.output_validators.pop(name, None)
         return Verdict(ok=True)
 
     def export(self) -> Dict[str, Dict[str, str]]:

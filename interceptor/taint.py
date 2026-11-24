@@ -16,16 +16,19 @@ Two modes, selected by cfg.taint_mode:
      tainted session to make unrelated sink calls, cutting the coarse mode's false
      positives. No competitor documents this.
 
-Known limitation (documented, tracked): value mode matches tokens that survive
-copy/substring; data that is re-encoded (e.g. base64) between source and sink is
-not yet matched — that is the labelled-dataflow follow-up. The coarse gate remains
-available as defense-in-depth for known-egress sinks.
+Value mode also fingerprints bounded common transformations (base64, URL-safe
+base64, hex and URL quoting) and concatenated token chunks. This is deterministic
+tracking, not semantic proof: encryption, lossy transforms, model paraphrase and
+unknown codecs remain outside its coverage. Coarse mode remains available for
+high-risk environments.
 """
 from __future__ import annotations
 
 import os
 import re
 import hashlib
+import base64
+from urllib.parse import quote
 import logging
 from enum import Enum
 from typing import Any, Iterable, Set
@@ -36,7 +39,8 @@ from interceptor.config import PolicyConfig
 
 logger = logging.getLogger("gateway.taint")
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-@./+=]{4,}")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-@./+=]+")
+_SATURATED = "fingerprint-budget-exhausted"
 
 
 class TaintLevel(str, Enum):
@@ -70,13 +74,32 @@ class TaintEngine:
 
     # ---- value-level fingerprints (R9) ----
     def _fingerprints(self, value: Any) -> Set[str]:
-        text = value if isinstance(value, str) else _dumps(value)
         out: Set[str] = set()
-        for tok in _TOKEN_RE.findall(text):
+        scalars = list(_scalar_texts(value))
+        tokens = [tok for scalar in scalars for tok in _TOKEN_RE.findall(scalar)]
+        # Consecutive windows recover short chunks without unrelated siblings
+        # poisoning the combined value. Keys are scanned separately so metadata
+        # does not interrupt a sequence of data values.
+        def candidates():
+            yield from tokens
+            yield from _key_texts(value)
+            for start in range(len(tokens)):
+                joined = tokens[start]
+                for end in range(start+1, min(len(tokens), start+16)):
+                    joined += tokens[end]
+                    if len(joined) > 512:
+                        break
+                    yield joined
+        for tok in candidates():
             if len(tok) >= self.cfg.taint_min_token_len:
-                out.add(hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16])
-                if len(out) >= self.cfg.taint_max_tokens:
-                    break
+                raw=tok.encode("utf-8")
+                variants={tok, base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode().rstrip("="), raw.hex(), quote(tok,safe="")}
+                for variant in sorted(variants):
+                    out.add(hashlib.sha256(variant.encode("utf-8")).hexdigest()[:16])
+                    if len(out) >= self.cfg.taint_max_tokens:
+                        out.remove(sorted(out)[0])
+                        out.add(_SATURATED)
+                        return out
         return out
 
     async def capture_source_output(self, session_id: str, result: Any) -> int:
@@ -96,7 +119,7 @@ class TaintEngine:
             return False
         # SMISMEMBER-style check; fall back to intersection for portability.
         stored = await self.redis.smembers(f"tvals:{session_id}")
-        return bool(arg_fps & set(stored))
+        return _SATURATED in stored or (bool(stored) and _SATURATED in arg_fps) or bool(arg_fps & set(stored))
 
     # ---- decision ----
     async def evaluate_tool_call(self, session_id: str, tool_name: str, arguments: Any = None) -> bool:
@@ -134,3 +157,28 @@ def _dumps(v: Any) -> str:
         return json.dumps(v)
     except (TypeError, ValueError):
         return str(v)
+
+
+def _scalar_texts(value: Any):
+    """Yield data values without JSON object keys, which are metadata rather
+    than pieces of a split secret."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _scalar_texts(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _scalar_texts(child)
+    elif value is not None:
+        yield str(value)
+
+
+def _key_texts(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield str(key)
+            yield from _key_texts(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _key_texts(child)

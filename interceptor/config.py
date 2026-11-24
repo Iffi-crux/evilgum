@@ -14,6 +14,7 @@ plus environment overrides. Nothing hardcodes a tool list anymore.
 from __future__ import annotations
 
 import os
+import json
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
@@ -78,6 +79,16 @@ class PolicyConfig:
     jwt_audience: str = "mcp-gateway"
     jwt_issuer: str = "mcp-gateway-idp"
     admin_scope: str = "mcp.admin"
+    delegation_exchange_scope: str = "mcp.delegate"
+    require_tenant_claim: bool = False  # Legacy embedded callers; prod loader enables it.
+
+    # --- gateway-owned safe fetch (MCP-009) ---
+    safe_fetch_tools: Dict[str, str] = field(default_factory=dict)
+    safe_fetch_allowed_hosts: Set[str] = field(default_factory=set)
+    safe_fetch_timeout_seconds: float = 10.0
+    safe_fetch_max_bytes: int = 1_048_576
+    safe_fetch_max_pdf_pages: int = 32
+    safe_fetch_max_text_chars: int = 100_000
 
     # --- upstream ---
     upstream_url: str = "https://mock-mcp-backend:9090/rpc"
@@ -107,8 +118,17 @@ class PolicyConfig:
     mcp_allowed_origins: Set[str] = field(default_factory=set)
     mcp_max_response_bytes: int = 1_048_576
     mcp_upstream_timeout_seconds: float = 30.0
+    mcp_upstream_protocol_version: str = "2025-11-25"
     audit_required: bool = False   # production builder enables durable intent logging
     legacy_rpc_enabled: bool = True
+
+    # --- OAuth 2.1 protected-resource boundary (HTTP /mcp only) ---
+    oauth_protected_resource_enabled: bool = False
+    oauth_resource_uri: Optional[str] = None
+    oauth_authorization_servers: tuple[str, ...] = ()
+    oauth_scopes_supported: Set[str] = field(default_factory=set)
+    oauth_base_scopes: Set[str] = field(default_factory=set)
+    oauth_tool_scopes: Dict[str, Set[str]] = field(default_factory=dict)
 
     # --- enforcement mode (OBS/ROLLOUT) ---
     # "enforce": block on any denial (default). "shadow": compute every decision
@@ -197,6 +217,10 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
     cfg.jwt_audience = os.environ.get("GATEWAY_JWT_AUDIENCE", cfg.jwt_audience)
     cfg.jwt_issuer = os.environ.get("GATEWAY_JWT_ISSUER", cfg.jwt_issuer)
     cfg.admin_scope = os.environ.get("GATEWAY_ADMIN_SCOPE", cfg.admin_scope)
+    tenant_setting = os.environ.get("GATEWAY_REQUIRE_TENANT", "true" if cfg.env == "prod" else "false").lower()
+    if tenant_setting not in {"true", "false"}:
+        raise ValueError("GATEWAY_REQUIRE_TENANT must be true or false")
+    cfg.require_tenant_claim = tenant_setting == "true"
 
     # Transport
     cfg.upstream_tls_verify = _bool_env("UPSTREAM_TLS_VERIFY", True)
@@ -212,8 +236,73 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
     cfg.mcp_allowed_origins = {origin.strip() for origin in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",") if origin.strip()}
     cfg.mcp_max_response_bytes = int(os.environ.get("MCP_MAX_RESPONSE_BYTES", cfg.mcp_max_response_bytes))
     cfg.mcp_upstream_timeout_seconds = float(os.environ.get("MCP_UPSTREAM_TIMEOUT_SECONDS", cfg.mcp_upstream_timeout_seconds))
+    cfg.mcp_upstream_protocol_version = os.environ.get(
+        "MCP_UPSTREAM_PROTOCOL_VERSION", cfg.mcp_upstream_protocol_version)
     if cfg.mcp_max_response_bytes <= 0 or cfg.mcp_upstream_timeout_seconds <= 0:
         raise ValueError("MCP response limit and timeout must be positive")
+    if cfg.mcp_upstream_protocol_version not in {"2025-11-25", "2026-07-28"}:
+        raise ValueError("MCP_UPSTREAM_PROTOCOL_VERSION must be 2025-11-25 or 2026-07-28")
+
+    cfg.oauth_protected_resource_enabled = _bool_env("OAUTH_PROTECTED_RESOURCE_ENABLED", False)
+    cfg.oauth_resource_uri = os.environ.get("OAUTH_RESOURCE_URI")
+    cfg.oauth_authorization_servers = tuple(
+        x.strip() for x in os.environ.get("OAUTH_AUTHORIZATION_SERVERS", "").split(",") if x.strip())
+    cfg.oauth_scopes_supported = {
+        x for x in os.environ.get("OAUTH_SCOPES_SUPPORTED", "").replace(",", " ").split() if x}
+    cfg.oauth_base_scopes = {
+        x for x in os.environ.get("OAUTH_BASE_SCOPES", "").replace(",", " ").split() if x}
+    raw_tool_scopes = os.environ.get("OAUTH_TOOL_SCOPES_JSON", "{}") or "{}"
+    try:
+        parsed_tool_scopes = json.loads(raw_tool_scopes)
+        if not isinstance(parsed_tool_scopes, dict):
+            raise ValueError
+        cfg.oauth_tool_scopes = {
+            str(tool): set(scopes) for tool, scopes in parsed_tool_scopes.items()
+            if isinstance(tool, str) and isinstance(scopes, list)
+            and all(isinstance(scope, str) for scope in scopes)
+        }
+        if len(cfg.oauth_tool_scopes) != len(parsed_tool_scopes):
+            raise ValueError
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise ValueError("OAUTH_TOOL_SCOPES_JSON must map tool names to scope arrays") from exc
+    cfg.delegation_exchange_scope = os.environ.get(
+        "GATEWAY_DELEGATION_SCOPE", cfg.delegation_exchange_scope).strip()
+    if not cfg.delegation_exchange_scope or any(ch.isspace() for ch in cfg.delegation_exchange_scope):
+        raise ValueError("GATEWAY_DELEGATION_SCOPE must be one nonempty scope token")
+
+    raw_safe_fetch = os.environ.get("SAFE_FETCH_TOOLS_JSON", "{}") or "{}"
+    try:
+        parsed_safe_fetch = json.loads(raw_safe_fetch)
+        if (not isinstance(parsed_safe_fetch, dict)
+                or any(not isinstance(tool, str) or not tool
+                       or not isinstance(path, str) or not path
+                       for tool, path in parsed_safe_fetch.items())):
+            raise ValueError
+        cfg.safe_fetch_tools = dict(parsed_safe_fetch)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise ValueError("SAFE_FETCH_TOOLS_JSON must map tool names to dotted URL argument paths") from exc
+    cfg.safe_fetch_allowed_hosts = {
+        host.strip() for host in os.environ.get("SAFE_FETCH_ALLOWED_HOSTS", "").split(",") if host.strip()
+    }
+    cfg.safe_fetch_timeout_seconds = float(os.environ.get(
+        "SAFE_FETCH_TIMEOUT_SECONDS", cfg.safe_fetch_timeout_seconds))
+    cfg.safe_fetch_max_bytes = int(os.environ.get("SAFE_FETCH_MAX_BYTES", cfg.safe_fetch_max_bytes))
+    cfg.safe_fetch_max_pdf_pages = int(os.environ.get(
+        "SAFE_FETCH_MAX_PDF_PAGES", cfg.safe_fetch_max_pdf_pages))
+    cfg.safe_fetch_max_text_chars = int(os.environ.get(
+        "SAFE_FETCH_MAX_TEXT_CHARS", cfg.safe_fetch_max_text_chars))
+    if cfg.safe_fetch_tools and not cfg.safe_fetch_allowed_hosts:
+        raise ValueError("SAFE_FETCH_ALLOWED_HOSTS is required when safe fetch tools are configured")
+    if (not 0 < cfg.safe_fetch_timeout_seconds <= 30
+            or not 1 <= cfg.safe_fetch_max_bytes <= 8 * 1024 * 1024
+            or not 1 <= cfg.safe_fetch_max_pdf_pages <= 256
+            or not 1 <= cfg.safe_fetch_max_text_chars <= 1_000_000):
+        raise ValueError("Safe fetch bounds are invalid")
+    for tool_name in cfg.safe_fetch_tools:
+        cfg.capabilities.setdefault(tool_name, set()).update(
+            {Capability.SOURCE, Capability.NET_EGRESS})
+    from interceptor.oauth_resource import validate_oauth_config
+    validate_oauth_config(cfg)
     cfg.enforcement_mode = os.environ.get("GATEWAY_ENFORCEMENT_MODE", cfg.enforcement_mode).lower()
     cfg.metrics_enabled = _bool_env("GATEWAY_METRICS_ENABLED", cfg.metrics_enabled)
 

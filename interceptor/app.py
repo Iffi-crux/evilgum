@@ -7,14 +7,19 @@ Required environment (the gateway REFUSES TO START without safe values):
   GATEWAY_JWT_PUBLIC_KEY=<PEM>          (asymmetric) or GATEWAY_JWT_SECRET (dev HS*)
   GATEWAY_JWT_AUDIENCE / GATEWAY_JWT_ISSUER
   MACAROON_ROOT_KEY=<>=32 bytes>       (no known placeholder)
-  UPSTREAM_MCP_URL, UPSTREAM_CA_BUNDLE, CLIENT_CERT, CLIENT_KEY (for mTLS)
+  UPSTREAM_MCP_URL, MCP_UPSTREAM_PROTOCOL_VERSION=2025-11-25|2026-07-28
+  UPSTREAM_CA_BUNDLE, CLIENT_CERT, CLIENT_KEY (for mTLS)
   REDIS_URL, DATABASE_URL, WEBHOOK_URL
+  Optional OAuth resource mode: OAUTH_PROTECTED_RESOURCE_ENABLED=true plus
+  OAUTH_RESOURCE_URI, OAUTH_AUTHORIZATION_SERVERS and reviewed scope mappings
 """
 from __future__ import annotations
 
 import os
+import asyncio
 import logging
 import json
+import http.cookiejar
 import ssl
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -28,6 +33,7 @@ from interceptor.auth import JwtVerifier
 from interceptor.taint import TaintEngine
 from interceptor.durable_state import DurableState, DurableTaintEngine, SingleWorkerLock
 from interceptor.rbac import RbacEngine
+from interceptor.action_policy import ActionPolicyEngine
 from interceptor.rate_limiter import RedisTokenBucketRateLimiter
 from interceptor.schema_lock import SchemaLock
 from interceptor.egress_guard import EgressGuard
@@ -41,6 +47,14 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gateway")
 
 _BANNED_ROOT_KEYS = {b"anti_gravity_root_key", b"root_secret", b"", b"changeme"}
+
+
+class _RejectUpstreamCookies(http.cookiejar.DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
 
 
 def _macaroon_root() -> bytes:
@@ -65,6 +79,8 @@ def build_production_app(*, verifier_factory=JwtVerifier):
             raise RuntimeError("Production upstream must use HTTPS")
     data_dir = Path(os.environ.get("EVILGUM_DATA_DIR", "data")).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
+    from interceptor.project_trust import configured_project_trust
+    project_trust = configured_project_trust(os.environ,cfg.upstream_url,data_dir / 'project-trust.db')
     if (data_dir / "initialized.json").exists() and any(not (data_dir / name).exists() for name in ("admin.db", "security.db", "audit.log.jsonl")):
         raise RuntimeError("Incomplete durable state; restore a verified backup")
     expected_db = "sqlite+aiosqlite:///" + str(data_dir / "admin.db").replace("\\", "/")
@@ -72,6 +88,17 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         raise RuntimeError("Production beta DATABASE_URL must point to admin.db in EVILGUM_DATA_DIR")
     cfg.audit_required = True
     cfg.legacy_rpc_enabled = cfg.env != "prod"
+    session_mode = os.environ.get('MCP_UPSTREAM_STATEFUL_EXPERIMENTAL', 'false')
+    if session_mode not in ('true', 'false'):
+        raise RuntimeError('MCP_UPSTREAM_STATEFUL_EXPERIMENTAL must be true or false')
+    session_key_file = os.environ.get('UPSTREAM_SESSION_KEY_FILE')
+    if session_mode == 'true':
+        if not session_key_file or cfg.mcp_upstream_protocol_version != '2025-11-25':
+            raise RuntimeError('Stateful upstreams require a session key file and MCP 2025-11-25')
+        if cfg.enforcement_mode != 'enforce':
+            raise RuntimeError('Stateful upstreams require enforced policy')
+    elif (data_dir/'upstream-sessions-required.json').exists():
+        raise RuntimeError('Stateful upstream journal exists; clean up sessions before disabling the feature')
     worker_lock = SingleWorkerLock(data_dir)
     state = DurableState(data_dir / "security.db")
 
@@ -89,16 +116,100 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         if verify is False:
             raise RuntimeError("Client certificates require verified TLS")
         verify.load_cert_chain(cfg.client_cert, cfg.client_key)
+    upstream_auth = None
+    upstream_transport = None
+    upstream_limits = httpx.Limits(max_connections=200, max_keepalive_connections=50)
+    token_file = os.environ.get('UPSTREAM_BEARER_TOKEN_FILE')
+    if token_file:
+        from interceptor.upstream_auth import FixedEndpointBearer, FixedEndpointTransport, load_bearer_file
+        upstream_auth = FixedEndpointBearer(cfg.upstream_url, load_bearer_file(token_file))
+        upstream_transport = FixedEndpointTransport(cfg.upstream_url,
+            httpx.AsyncHTTPTransport(verify=verify,limits=upstream_limits,trust_env=False))
     http_client = httpx.AsyncClient(
         verify=verify,
-        limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
+        auth=upstream_auth,
+        transport=upstream_transport,
+        trust_env=False,
+        follow_redirects=False,
+        limits=upstream_limits,
         timeout=httpx.Timeout(30.0),
     )
+    if session_mode == 'true':
+        http_client.cookies.jar.set_policy(_RejectUpstreamCookies())
 
     r_taint = redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
     r_rate = redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
 
     rbac = RbacEngine(sqlalchemy_role_loader, cache_ttl=0.0)
+    action_policy_path = os.environ.get("ACTION_POLICY_PATH")
+    action_policy_required = os.environ.get("ACTION_POLICY_REQUIRED", "false").lower() in ("1", "true", "yes", "on")
+    if action_policy_required and not action_policy_path:
+        raise RuntimeError("ACTION_POLICY_REQUIRED is enabled but ACTION_POLICY_PATH is missing")
+    action_policy = ActionPolicyEngine.load(action_policy_path) if action_policy_path else ActionPolicyEngine.disabled()
+    signed_paths = [os.environ.get(name) for name in ("ACTION_POLICY_MANIFEST_PATH", "ACTION_POLICY_SIGNATURE_PATH", "ACTION_POLICY_TRUST_FILE")]
+    signed_required = os.environ.get("ACTION_POLICY_SIGNATURE_REQUIRED", "false")
+    acceptance_required = os.environ.get("ACTION_POLICY_ACCEPTANCE_REQUIRED", "false")
+    if acceptance_required not in {"true", "false"}:
+        raise RuntimeError("ACTION_POLICY_ACCEPTANCE_REQUIRED must be true or false")
+    if acceptance_required == "true" and signed_required != "true":
+        raise RuntimeError("Policy acceptance requires mandatory signed policy")
+    if signed_required not in {"true", "false"}:
+        raise RuntimeError("ACTION_POLICY_SIGNATURE_REQUIRED must be true or false")
+    if any(signed_paths) or signed_required == "true":
+        if not action_policy_path or not all(signed_paths):
+            raise RuntimeError("Signed policy requires policy, manifest, signature and pinned trust files")
+        from interceptor.signed_policy import load_signed_policy
+        action_policy = load_signed_policy(action_policy_path, *signed_paths, state_path=data_dir / "security.db",
+                                          acceptance_required=acceptance_required == "true")
+    if action_policy_required and not action_policy.enabled:
+        raise RuntimeError("Required action policy is disabled")
+    runtime_security = None
+    runtime_enabled = os.environ.get("RUNTIME_SECURITY_ENABLED", "false")
+    if os.environ.get('MANDATORY_MEDIATION_REQUIRED','false')=='true' and runtime_enabled!='true':
+        raise RuntimeError('Mandatory mediation requires runtime security')
+    if runtime_enabled not in {"true", "false"}:
+        raise RuntimeError("RUNTIME_SECURITY_ENABLED must be true or false")
+    guarded = any(b.get("require_approval") or b.get("require_delegation") for b in action_policy.bindings.values())
+    if guarded and runtime_enabled != "true":
+        raise RuntimeError("Guarded action bindings require runtime security")
+    if runtime_enabled == "true":
+        from interceptor.runtime_security import RuntimeSecurity
+        from interceptor.approvals import ApprovalStore
+        from interceptor.delegation import DelegationAuthority
+        from interceptor.outcomes import OutcomeLedger
+        from interceptor.coverage import GatewayAttestor
+        from interceptor.provider_receipts import ProviderReceiptVerifier
+        from interceptor.call_graph import CallGraph
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        import hashlib, hmac
+        if cfg.enforcement_mode != "enforce" or not cfg.audit_required:
+            raise RuntimeError("Runtime security requires enforcement and durable audit")
+        key_path = os.environ.get("DELEGATION_SECRET_FILE")
+        if not key_path:
+            raise RuntimeError("DELEGATION_SECRET_FILE is required")
+        delegation_secret = Path(key_path).read_bytes()
+        receipt_keys_path = os.environ.get("PROVIDER_RECEIPT_KEYS_FILE")
+        receipt_verifier = ProviderReceiptVerifier.from_file(receipt_keys_path) if receipt_keys_path else None
+        graph_key_path = os.environ.get("CALL_GRAPH_PRIVATE_KEY_FILE")
+        graph_key_id = os.environ.get("CALL_GRAPH_KEY_ID")
+        graph_required = os.environ.get("CALL_GRAPH_REQUIRED", "false")
+        if graph_required not in {"true", "false"}:
+            raise RuntimeError("CALL_GRAPH_REQUIRED must be true or false")
+        if bool(graph_key_path) != bool(graph_key_id):
+            raise RuntimeError("Call graph key file and key id must be configured together")
+        if graph_required == "true" and not graph_key_path:
+            raise RuntimeError("CALL_GRAPH_REQUIRED needs a private key file and key id")
+        call_graph = (CallGraph(data_dir / "security.db",
+            Ed25519PrivateKey.from_private_bytes(Path(graph_key_path).read_bytes()), graph_key_id)
+            if graph_key_path else None)
+        attestation_secret = hmac.new(delegation_secret, b"evilgum-provider-attestation-v1", hashlib.sha256).digest()
+        from interceptor.mediation import configured_signer
+        attestor = configured_signer(os.environ, lambda: GatewayAttestor(attestation_secret))
+        runtime_security = RuntimeSecurity(action_policy,
+            ApprovalStore(data_dir / "security.db"),
+            DelegationAuthority(delegation_secret, path=data_dir / "security.db"),
+            OutcomeLedger(data_dir / "security.db"), attestor=attestor, provider=cfg.upstream_url,
+            receipt_verifier=receipt_verifier, call_graph=call_graph)
     webhook_url = os.environ.get("WEBHOOK_URL")
     _alert_client = httpx.AsyncClient(verify=True, timeout=httpx.Timeout(5.0))
 
@@ -110,6 +221,45 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         except Exception as e:
             logger.error("alert dispatch failed: %s", e)
 
+    from interceptor.identity_registry import IdentityRegistry
+    audit_log = AuditLog(os.environ.get("AUDIT_LOG_PATH", str(data_dir / "audit.log.jsonl")))
+    audit_governance = None
+    evidence_key_path = os.environ.get("AUDIT_EVIDENCE_PRIVATE_KEY_FILE")
+    evidence_key_id = os.environ.get("AUDIT_EVIDENCE_KEY_ID")
+    if bool(evidence_key_path) != bool(evidence_key_id):
+        raise RuntimeError("Audit evidence key file and key id must be configured together")
+    if evidence_key_path:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from interceptor.audit_governance import AuditGovernance, ImmutableEvidenceStore, S3ObjectLockEvidenceStore
+        retention = int(os.environ.get("AUDIT_RETENTION_DAYS", "365"))
+        evidence_dir = os.environ.get("AUDIT_EVIDENCE_DIR")
+        evidence_bucket = os.environ.get("AUDIT_EVIDENCE_S3_BUCKET")
+        if evidence_dir and evidence_bucket:
+            raise RuntimeError("Configure one audit evidence destination")
+        sink = (S3ObjectLockEvidenceStore(evidence_bucket,
+                prefix=os.environ.get("AUDIT_EVIDENCE_S3_PREFIX", "audit/"))
+                if evidence_bucket else ImmutableEvidenceStore(evidence_dir)
+                if evidence_dir else None)
+        audit_governance = AuditGovernance(audit_log,
+            Ed25519PrivateKey.from_private_bytes(Path(evidence_key_path).read_bytes()),
+            evidence_key_id, retention, sink=sink)
+    safe_fetch = None
+    if cfg.safe_fetch_tools:
+        from interceptor.safe_fetch import SafeFetchService
+        safe_fetch = SafeFetchService(
+            cfg.safe_fetch_tools,
+            cfg.safe_fetch_allowed_hosts,
+            timeout=cfg.safe_fetch_timeout_seconds,
+            max_bytes=cfg.safe_fetch_max_bytes,
+            max_pdf_pages=cfg.safe_fetch_max_pdf_pages,
+            max_text_chars=cfg.safe_fetch_max_text_chars,
+        )
+    from interceptor.output_provenance import configured_output_provenance
+    output_provenance = configured_output_provenance(os.environ, data_dir / "security.db")
+    from interceptor.inventory import configured_inventory
+    inventory = configured_inventory(os.environ, data_dir / "security.db")
+    from interceptor.workload_policy import configured_workloads
+    workloads = configured_workloads(os.environ, data_dir / "security.db", audit_log)
     deps = Deps(
         verifier=verifier,
         taint=DurableTaintEngine(cfg, state, redis_client=r_taint),
@@ -123,9 +273,20 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         macaroon=MacaroonEvaluator(root_key),
         alert_hook=alert_hook,
         admin_router=admin_router,
-        audit=AuditLog(os.environ.get("AUDIT_LOG_PATH", str(data_dir / "audit.log.jsonl"))),
+        audit=audit_log,
         metrics=MetricsCollector(),
+        action_policy=action_policy,
+        runtime_security=runtime_security,
+        identity_registry=IdentityRegistry(data_dir / "security.db"),
+        audit_governance=audit_governance,
+        safe_fetch=safe_fetch,
+        output_provenance=output_provenance,
+        inventory=inventory,
+        workloads=workloads,
+        project_trust=project_trust if hasattr(project_trust,'check') else None,
     )
+    from interceptor.mode_policy import configured_mode_policy
+    deps.mode_policy = configured_mode_policy(os.environ, cfg, deps, data_dir / "security.db")
     deps.schema_lock.bind_state(state)
     if (data_dir / "recovery.json").exists():
         deps.verifier.required_recovery_epoch = json.loads((data_dir / "recovery.json").read_text())["epoch"]
@@ -141,6 +302,7 @@ def build_production_app(*, verifier_factory=JwtVerifier):
     @asynccontextmanager
     async def lifespan(app):
         worker_lock.acquire()
+        session_reaper = None
         try:
             epoch_file = data_dir / "recovery.json"
             if not epoch_file.exists():
@@ -148,9 +310,27 @@ def build_production_app(*, verifier_factory=JwtVerifier):
             deps.verifier.required_recovery_epoch = json.loads(epoch_file.read_text())["epoch"]
             if not deps.verifier.required_recovery_epoch:
                 raise RuntimeError("Invalid deployment epoch")
+            if session_mode == 'true':
+                from interceptor.upstream_sessions import configured_sessions, close_upstream_session
+                deps.upstream_sessions = configured_sessions(data_dir, cfg.upstream_url,
+                    deps.verifier.required_recovery_epoch, session_key_file)
+                async def close_session(sid):
+                    await close_upstream_session(http_client, cfg, sid)
+                async def reap_sessions():
+                    while True:
+                        try:
+                            failures = await deps.upstream_sessions.reap(close_session)
+                            if failures:
+                                logger.error('Some upstream sessions require operator cleanup: %d', failures)
+                        except Exception:
+                            logger.exception('Upstream session cleanup failed')
+                        await asyncio.sleep(60)
+                session_reaper = asyncio.create_task(reap_sessions())
             if (data_dir / "initialized.json").exists() and any(not (data_dir / name).exists() for name in ("admin.db", "security.db", "audit.log.jsonl")):
                 raise RuntimeError("Incomplete durable state; restore a verified backup")
             deps.audit = AuditLog(deps.audit.path)
+            if deps.audit_governance is not None:
+                deps.audit_governance.audit = deps.audit
             deps.schema_lock.bind_state(state)
             await init_db()
             deps.waf.analyzer.find("Startup health check")
@@ -159,6 +339,18 @@ def build_production_app(*, verifier_factory=JwtVerifier):
             (data_dir / "initialized.json").write_text('{"initialized":true}')
             yield
         finally:
+            if session_reaper is not None:
+                session_reaper.cancel()
+                try:
+                    await session_reaper
+                except asyncio.CancelledError:
+                    pass
+                try:
+                    failures = await asyncio.wait_for(deps.upstream_sessions.reap(close_session, all_sessions=True), timeout=30)
+                    if failures:
+                        logger.error('Upstream sessions require operator cleanup: %d', failures)
+                except Exception:
+                    logger.exception('Upstream session cleanup did not complete')
             await http_client.aclose()
             await _alert_client.aclose()
             await deps.taint.close()

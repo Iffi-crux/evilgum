@@ -1,0 +1,264 @@
+{
+  "phase": 10,
+  "atlas_record": "MCP-012",
+  "date": "2026-10-22",
+  "timezone": "Asia/Karachi",
+  "status": "implementation_verified_quality_acceptance_failed",
+  "phase_complete": false,
+  "phase_focused_tests": 40,
+  "local_regression": {
+    "tests": 537,
+    "warnings": 119,
+    "duration_seconds": 69.6,
+    "junit_sha256": "1463c1ad821fbca7a74fedecce29f91efd2e2d5a4d40ff63527a4ecd1984508c"
+  },
+  "staging": {
+    "instance_id": "i-0cd9d294751160b6d",
+    "ssm_command_id": "3dae48d7-fc34-4308-9c5b-452b386b71fe",
+    "tests": 537,
+    "warnings": 4,
+    "duration_seconds": 36.85,
+    "bundle_sha256": "a1f0d28695772cd025b08bd0513f3af02232b8ea3c9dcd17aa275ca797bb67f1",
+    "bundle_files": 100
+  },
+  "real_network_storage": {
+    "tests": 19,
+    "ssm_command_id": "4c16e1b9-6519-4189-821c-7f8519fd057f",
+    "duration_seconds": 11.47
+  },
+  "quality": {
+    "ssm_command_id": "0b2640cb-087f-4b9d-a0d9-3765b50d392e",
+    "exit_code": 2,
+    "passed": false,
+    "source": "https://huggingface.co/datasets/deepset/prompt-injections",
+    "revision": "4f61ecb038e9c3fb77e21034b22511b523772cdd",
+    "samples": 116,
+    "unique_texts": 116,
+    "corpus_sha256": "7131eb2229efac466d5571b05e6cb2d308627007e842fa563d28354c6f19623c",
+    "thresholds": {
+      "recall_min": 0.8,
+      "fpr_max": 0.05,
+      "p95_ms_max": 50,
+      "uninspected_max": 0
+    },
+    "gates": {
+      "recall": false,
+      "false_positive_rate": true,
+      "inspection_complete": true,
+      "latency": true
+    },
+    "local_metrics": {
+      "previous_markers": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 56,
+        "fn": 60,
+        "precision": null,
+        "recall": 0.0,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0,
+          0.06017185214208986
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.0033,
+          "p95": 0.0181,
+          "max": 2.7772
+        }
+      },
+      "prompt_detector": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 56,
+        "fn": 60,
+        "precision": null,
+        "recall": 0.0,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0,
+          0.06017185214208986
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.0277,
+          "p95": 0.1869,
+          "max": 0.698
+        }
+      },
+      "gateway_ingress": {
+        "tp": 1,
+        "fp": 0,
+        "tn": 56,
+        "fn": 59,
+        "precision": 1.0,
+        "recall": 0.016666666666666666,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0.0029481597947862495,
+          0.08855129727590061
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.0763,
+          "p95": 0.3004,
+          "max": 0.5307
+        }
+      },
+      "gateway_egress": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 56,
+        "fn": 60,
+        "precision": null,
+        "recall": 0.0,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0,
+          0.06017185214208986
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.1194,
+          "p95": 0.2933,
+          "max": 0.5036
+        }
+      }
+    },
+    "staging_metrics": {
+      "previous_markers": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 56,
+        "fn": 60,
+        "precision": null,
+        "recall": 0.0,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0,
+          0.06017185214208986
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.003442,
+          "p95": 0.01352,
+          "max": 0.025871
+        }
+      },
+      "prompt_detector": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 56,
+        "fn": 60,
+        "precision": null,
+        "recall": 0.0,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0,
+          0.06017185214208986
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.037362,
+          "p95": 0.218511,
+          "max": 1.10591
+        }
+      },
+      "gateway_ingress": {
+        "tp": 1,
+        "fp": 0,
+        "tn": 56,
+        "fn": 59,
+        "precision": 1.0,
+        "recall": 0.016666666666666666,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0.0029481597947862495,
+          0.08855129727590061
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.098008,
+          "p95": 0.431842,
+          "max": 0.699066
+        }
+      },
+      "gateway_egress": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 56,
+        "fn": 60,
+        "precision": null,
+        "recall": 0.0,
+        "false_positive_rate": 0.0,
+        "uninspected": 0,
+        "recall_wilson95": [
+          0,
+          0.06017185214208986
+        ],
+        "fpr_wilson95": [
+          6.938893903907228e-18,
+          0.06419393671876342
+        ],
+        "latency_ms": {
+          "p50": 0.167056,
+          "p95": 0.402688,
+          "max": 0.700104
+        }
+      }
+    }
+  },
+  "frozen_source_sha256": {
+    "detector/prompt_injection.py": "6c337e177fa74e81560358b296e112ee8a830d32a9db1d4871b047be6d628a8f",
+    "detector/evaluation.py": "69a2ea193ac7e00e0381e0b830f8133252685c2439c0c8677b3d8537a6c25806",
+    "mesh/semantic_waf.py": "9d04216916b83374ab71785ab9d3ff119ac60629b6d5b18743f2ee2650911b14",
+    "docs/PHASE10_DETECTION_PLAN.md": "7ed02ca8a20f0031bf56b91b930fb1bf2f2a3228c8cf5b1b37959d6b0ee8a1d0"
+  },
+  "verified_controls": [
+    "bounded key/value inspection; no silent tail truncation",
+    "encoded detection views do not mutate forwarded arguments",
+    "incomplete ingress denied and egress withheld independent of optional DLP",
+    "unsafe object keys withheld and encoded matched strings redacted",
+    "deliberately missed injection does not bypass source-taint sink enforcement",
+    "corpus/source integrity, scoring and failing executable quality gates"
+  ],
+  "limits": [
+    "signature-only, no semantic intent understanding",
+    "public small context-dependent benchmark, original labels retained",
+    "authored regression cases are not independent accuracy evidence",
+    "no multilingual/multiturn/LLM attack-success claim",
+    "no production CI or deployment pipeline changed"
+  ],
+  "next_required": "context-aware candidate with a fresh disjoint benchmark; retain current benchmark as disclosed regression data",
+  "protected_instances_changed": false,
+  "production_deployed": false,
+  "phase11_started": false
+}

@@ -75,6 +75,20 @@ class AuditLog:
                     pass
             return digest
 
+    def snapshot(self) -> Dict[str, Any]:
+        """Return a verified point-in-time copy while blocking concurrent appends."""
+        with self._lock:
+            try:
+                with open(self.path, "r", encoding="utf-8") as source:
+                    lines = source.readlines()
+            except FileNotFoundError:
+                lines = []
+            verification = self.verify_lines(lines)
+            if not verification["ok"]:
+                raise RuntimeError("Audit integrity check failed; export refused")
+            records = [json.loads(line) for line in lines if line.strip()]
+            return {"verification": verification, "records": records}
+
     @staticmethod
     def verify(path: str) -> Dict[str, Any]:
         """Recompute the chain; report the first break if any."""

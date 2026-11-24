@@ -16,8 +16,10 @@ could forge an admin token. This module:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import List, Optional
+from urllib.parse import urlsplit
 
 import jwt  # PyJWT
 
@@ -46,6 +48,10 @@ class Principal:
     session_id: str = ""          # per-conversation taint scope (sid/jti), NOT the identity
     token_id: str = ""            # jti, for replay tracking
     tenant_id: str = "default"    # multi-tenant isolation (tenant/org/tid claim)
+    issued_at: int = 0             # used for lifecycle/offboarding enforcement
+    workload_id: str = ""          # optional signed machine-workload binding
+    workload_epoch: int = 0
+    expires_at: int = 0
 
     def has_scope(self, scope: str) -> bool:
         return scope in self.scopes
@@ -62,7 +68,28 @@ class JwtVerifier:
         self.required_recovery_epoch = None
         self.cfg = cfg
         self.alg = cfg.jwt_alg
-        self._key = self._resolve_key(cfg)
+        if cfg.env == "prod" and self.alg.upper() not in {"RS256", "ES256"}:
+            raise RuntimeError("Production JWT algorithm must be RS256 or ES256")
+        self._jwk_client = None
+        if cfg.jwt_jwks_url:
+            if cfg.jwt_public_key:
+                raise RuntimeError("Configure either GATEWAY_JWT_PUBLIC_KEY or GATEWAY_JWT_JWKS_URL")
+            parsed = urlsplit(cfg.jwt_jwks_url)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                    or parsed.query or parsed.fragment):
+                raise RuntimeError("GATEWAY_JWT_JWKS_URL must be credential-free HTTPS")
+            if not math.isfinite(cfg.jwt_jwks_ttl) or cfg.jwt_jwks_ttl <= 0:
+                raise RuntimeError("GATEWAY_JWT_JWKS_TTL must be positive")
+            # Cache the set for a bounded interval. Do not cache individual
+            # signing keys indefinitely, or removed keys would outlive JWKS
+            # rotation and revocation.
+            self._jwk_client = jwt.PyJWKClient(
+                cfg.jwt_jwks_url, cache_keys=False,
+                lifespan=cfg.jwt_jwks_ttl, timeout=5,
+            )
+            self._key = None
+        else:
+            self._key = self._resolve_key(cfg)
 
     def _resolve_key(self, cfg: PolicyConfig) -> str:
         alg = cfg.jwt_alg.upper()
@@ -94,14 +121,16 @@ class JwtVerifier:
 
     def verify(self, token: str) -> Principal:
         try:
+            key = (self._jwk_client.get_signing_key_from_jwt(token).key
+                   if self._jwk_client is not None else self._key)
             payload = jwt.decode(
                 token,
-                self._key,
+                key,
                 algorithms=[self.alg],
                 audience=self.cfg.jwt_audience,
                 issuer=self.cfg.jwt_issuer,
                 options={
-                    "require": ["exp", "aud", "iss", "sub"],
+                    "require": ["exp", "aud", "iss", "sub", "iat"],
                     "verify_exp": True,
                     "verify_aud": True,
                     "verify_iss": True,
@@ -123,7 +152,23 @@ class JwtVerifier:
         # Taint scope: prefer an explicit session id claim, else the token id,
         # so taint is per-conversation and never sticks to the identity forever.
         session_id = payload.get("sid") or payload.get("jti") or f"{sub}:{payload.get('iat','')}"
-        tenant = payload.get("tenant") or payload.get("org") or payload.get("tid") or "default"
+        tenant_values = [payload[k] for k in ('tenant', 'org', 'tid') if k in payload]
+        if any(not isinstance(v, str) or not v.strip() or len(v) > 512 for v in tenant_values):
+            raise AuthError("invalid tenant identity")
+        if len(set(tenant_values)) > 1:
+            raise AuthError("ambiguous tenant identity")
+        if self.cfg.require_tenant_claim and not tenant_values:
+            raise AuthError("tenant identity required")
+        tenant = tenant_values[0] if tenant_values else 'default'
+        workload_id = payload.get('eg_workload', '')
+        workload_epoch = payload.get('eg_workload_epoch', 0)
+        if 'eg_workload' in payload or 'eg_workload_epoch' in payload:
+            if (not isinstance(workload_id, str) or not 1 <= len(workload_id) <= 256
+                    or type(workload_epoch) is not int or not 1 <= workload_epoch < 2**63
+                    or type(payload.get('iat')) is not int or type(payload.get('exp')) is not int
+                    or any(not isinstance(payload.get(k), str) or not 1 <= len(payload[k]) <= 512
+                           for k in ('sid', 'jti'))):
+                raise AuthError('invalid workload identity claims')
         return Principal(
             agent_id=sub,
             scopes=scopes,
@@ -131,6 +176,10 @@ class JwtVerifier:
             session_id=str(session_id),
             token_id=str(payload.get("jti", "")),
             tenant_id=str(tenant),
+            issued_at=payload.get("iat") if type(payload.get("iat")) is int else 0,
+            workload_id=workload_id,
+            workload_epoch=workload_epoch,
+            expires_at=payload.get('exp') if type(payload.get('exp')) is int else 0,
         )
 
 

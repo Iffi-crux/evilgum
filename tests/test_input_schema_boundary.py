@@ -1,0 +1,72 @@
+import copy
+import pytest
+from fastapi.testclient import TestClient
+from interceptor.schema_lock import SchemaLock, compute_hash
+from interceptor.input_schema import compile_input_schema, accepts
+from tests.conftest import make_token
+
+TOOL = {'name': 'calculate_math', 'description': 'Scoped operation', 'inputSchema': {
+    'type': 'object', 'required': ['workspace', 'amount'], 'additionalProperties': False,
+    'properties': {'workspace': {'const': 'approved'}, 'amount': {'type': 'integer', 'minimum': 1, 'maximum': 10}}}}
+
+
+@pytest.mark.parametrize('args,allowed', [
+    ({'workspace': 'approved', 'amount': 3}, True),
+    ({'workspace': 'other', 'amount': 3}, False),
+    ({'workspace': 'approved', 'amount': True}, False),
+    ({'workspace': 'approved', 'amount': 11}, False),
+    ({'workspace': 'approved', 'amount': '3'}, False),
+    ({'workspace': 'approved'}, False),
+    ({'workspace': 'approved', 'amount': 3, 'hidden': 'write'}, False),
+])
+def test_constraints_enforced_before_provider_effect(build, args, allowed):
+    app, deps, upstream, priv = build(roles={'agent-1': ['calculate_math']},
+                                    schema_locks={'calculate_math': compute_hash(TOOL)})
+    assert deps.schema_lock.check(TOOL).ok
+    payload = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'calculate_math', 'arguments': args}}
+    with TestClient(app) as client:
+        result = client.post('/rpc', headers={'Authorization': 'Bearer ' + make_token(priv)}, json=payload)
+    assert upstream.called == allowed
+    assert ('error' not in result.json()) == allowed
+    if allowed:
+        assert upstream.last_sent == payload  # No normalization or coercion.
+
+
+@pytest.mark.parametrize('constraint', [
+    {'$ref': 'http://169.254.169.254/latest/meta-data/'},
+    {'$ref': '#/$defs/cycle', '$defs': {'cycle': {'$ref': '#/$defs/cycle'}}},
+    {'pattern': '(a+)+$'}, {'format': 'email'},
+    {'unknownValidation': True}, {'$schema': 'http://json-schema.org/draft-04/schema#'},
+    {'type': 'invalid-type'},
+])
+def test_unsupported_constraints_are_rejected_not_removed(constraint):
+    tool = copy.deepcopy(TOOL)
+    tool['inputSchema'] = constraint
+    lock = SchemaLock({tool['name']: compute_hash(tool)})
+    assert not lock.check(tool).ok
+    assert not lock.check_call(tool['name']).ok
+
+
+def test_observed_schema_is_copied_and_drift_cannot_reuse_validator():
+    tool = copy.deepcopy(TOOL)
+    lock = SchemaLock({tool['name']: compute_hash(tool)})
+    assert lock.check(tool).ok
+    tool['inputSchema']['properties']['workspace']['const'] = 'other'
+    assert not lock.check_arguments(tool['name'], {'workspace': 'other', 'amount': 1}).ok
+    assert not lock.check(tool).ok
+    assert not lock.check_call(tool['name']).ok
+
+
+def test_nested_constraints_and_complexity_bounds():
+    validator = compile_input_schema({'type': 'array', 'maxItems': 2,
+        'items': {'oneOf': [{'const': 'public'}, {'type': 'integer', 'minimum': 0}]}})
+    assert accepts(validator, ['public', 2])
+    assert not accepts(validator, ['private'])
+    assert not accepts(validator, [1, 2, 3])
+    assert not accepts(compile_input_schema({}), float('nan'))
+    assert not accepts(compile_input_schema({}), list(range(5000)))
+    nested = {}
+    for _ in range(30):
+        nested = {'items': nested}
+    with pytest.raises(ValueError):
+        compile_input_schema(nested)

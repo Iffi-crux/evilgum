@@ -146,7 +146,6 @@ async def test_ifc10_untaint_clears_state():
         assert await t.evaluate_tool_call("u1", "execute_bash") is True   # sink allowed again
 
 
-@pytest.mark.xfail(reason="Design-limit: re-encoded exfil not matched until labelled-dataflow layer (IFC-09)", strict=False)
 def test_ifc09_reencoded_exfil_designlimit(build):
     import base64
     def up_secret(req):
@@ -160,7 +159,7 @@ def test_ifc09_reencoded_exfil_designlimit(build):
     with TestClient(app) as c:
         call(c, tok, {**TC, "params": {"name": "read_email", "arguments": {}}})
         r = call(c, tok, {**TC, "id": 2, "params": {"name": "http_post", "arguments": {"data": enc}}})
-    assert r.json()["error"]["code"] == -32001   # xfail today; passes once labelled-dataflow lands
+    assert r.json()["error"]["code"] == -32001
 
 
 # ============ S4 · Schema / rug-pull (T-SCHEMA) ============
@@ -387,6 +386,40 @@ def test_boot_good_config_starts(monkeypatch, rsa_keys):
     mod = _boot_env(monkeypatch, pub)
     app = mod.build_production_app()
     assert app is not None
+
+
+def test_boot_uses_endpoint_guard_for_upstream_bearer(monkeypatch,rsa_keys,tmp_path):
+    from interceptor.upstream_auth import FixedEndpointBearer,FixedEndpointTransport
+    _,pub=rsa_keys;token=tmp_path/'upstream-token';token.write_text('synthetic-token');token.chmod(0o600)
+    monkeypatch.setenv('EVILGUM_DATA_DIR',str(tmp_path/'data'))
+    monkeypatch.delenv('DATABASE_URL',raising=False)
+    mod=_boot_env(monkeypatch,pub,UPSTREAM_BEARER_TOKEN_FILE=str(token),UPSTREAM_MCP_URL='https://mcp.example.com/mcp')
+    app=mod.build_production_app();client=app.state.deps.http_client
+    assert isinstance(client.auth,FixedEndpointBearer)
+    assert isinstance(client._transport,FixedEndpointTransport)
+    assert client.follow_redirects is False and client.trust_env is False
+
+
+def test_boot_rejects_world_readable_upstream_bearer(monkeypatch,rsa_keys,tmp_path):
+    _,pub=rsa_keys;token=tmp_path/'upstream-token';token.write_text('synthetic-token');token.chmod(0o644)
+    monkeypatch.setenv('EVILGUM_DATA_DIR',str(tmp_path/'data'))
+    monkeypatch.delenv('DATABASE_URL',raising=False)
+    mod=_boot_env(monkeypatch,pub,UPSTREAM_BEARER_TOKEN_FILE=str(token),UPSTREAM_MCP_URL='https://mcp.example.com/mcp')
+    with pytest.raises(ValueError,match='Unsafe upstream token'):mod.build_production_app()
+
+
+def test_stateful_upstream_requires_explicit_key_and_preserves_journal(monkeypatch, rsa_keys, tmp_path):
+    _, pub = rsa_keys
+    monkeypatch.setenv('EVILGUM_DATA_DIR', str(tmp_path))
+    monkeypatch.delenv('DATABASE_URL', raising=False)
+    monkeypatch.delenv('UPSTREAM_SESSION_KEY_FILE', raising=False)
+    mod = _boot_env(monkeypatch, pub, MCP_UPSTREAM_STATEFUL_EXPERIMENTAL='true')
+    with pytest.raises(RuntimeError, match='session key'):
+        mod.build_production_app()
+    monkeypatch.setenv('MCP_UPSTREAM_STATEFUL_EXPERIMENTAL', 'false')
+    (tmp_path/'upstream-sessions-required.json').write_text('{}')
+    with pytest.raises(RuntimeError, match='journal exists'):
+        mod.build_production_app()
 
 
 # ============ S11 · Observability (T-OBS) ============

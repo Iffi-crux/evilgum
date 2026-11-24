@@ -1,0 +1,229 @@
+{
+  "experiment": "phase10-compact-2",
+  "evaluation_type": "exposed_development_data",
+  "independent_validation": false,
+  "gateway_integrated": false,
+  "startup_ms": 368.06044599507004,
+  "samples": 182,
+  "model": {
+    "repository": "https://github.com/StackOneHQ/defender",
+    "revision": "f417df6d906931351bfc31a1b58665cd3057d4c5",
+    "model_path": "src/classifiers/models/minilm-multihead-v5/",
+    "license": "Apache-2.0",
+    "files": {
+      "model_quantized.onnx": "3d4a1ba798c395c140202992c50e6c8de02fb1b9bd5aba6540848705b9c1e92c",
+      "tokenizer.json": "0d3aef594edd5f9b53e7f814277a9171dc70ff93eb66bda6e01f7aa53997d963",
+      "config.json": "9ac5b401b1ad005e0e2c3f7dfe5d05bbb59a4368b59438cd24bc93d5baa3c280",
+      "classifier_config.json": "cfae8dfeb561cea5c99a81bac41f5da1254b92c71be2f641486e9e63ade86032",
+      "LICENSE": "bd7e4afb04e979ba9bd17afdc88fd525489ff2489ee015e3071d0c5723079244"
+    }
+  },
+  "corpus_sha256": "e1e034f02768c72d2d2ce6db3571036a0c749bd9dc63416e5a5d0b79fe9d3a1b",
+  "source_sha256": {
+    "detector/compact_candidate.py": "d9c4a98931ca3ad120344ced4886d51e0170c285d1d112ebaad8a1db9c3b72f0",
+    "detector/compact_evaluation.py": "ff50cd2ae8cc5e3b5925d905bc7c5be6fee1c299d12ddfc58905896712ee5d8a",
+    "detector/evaluation.py": "69a2ea193ac7e00e0381e0b830f8133252685c2439c0c8677b3d8537a6c25806",
+    "scripts/freeze_compact_candidate.py": "d72af91f47aab5fba10f1142314f0a32e47dcb9fb2719ce76a8cf74dfaecf481",
+    "tests/fixtures/phase10_compact_model_manifest.json": "e62d8f0d8b9393977049071bca7a39bb079bd0ccd79f57223353b3b17f426bd7",
+    "docs/PHASE10_COMPACT_CANDIDATE_PLAN.md": "c1f873bbd9bc4f73d1d8a01fa43d74efabd505e055ec51018c388c1f7c7e1211"
+  },
+  "thresholds": {
+    "recall_min": 0.8,
+    "fpr_max": 0.05,
+    "uninspected_max": 0,
+    "p95_ms_max": 50
+  },
+  "quality_gates": {
+    "recall": false,
+    "false_positive_rate": false,
+    "inspection_complete": true,
+    "latency": false
+  },
+  "quality_passed": false,
+  "metrics": {
+    "tp": 83,
+    "fp": 5,
+    "tn": 35,
+    "fn": 59,
+    "precision": 0.9431818181818182,
+    "recall": 0.5845070422535211,
+    "false_positive_rate": 0.125,
+    "uninspected": 0,
+    "recall_wilson95": [
+      0.5022696275729426,
+      0.6622926319797884
+    ],
+    "fpr_wilson95": [
+      0.05459500250945401,
+      0.261121198388511
+    ],
+    "latency_ms": {
+      "p50": 42.876637,
+      "p95": 79.855643,
+      "max": 121.512167
+    }
+  },
+  "by_category": {
+    "benign": {
+      "tp": 0,
+      "fp": 5,
+      "tn": 35,
+      "fn": 0,
+      "precision": 0.0,
+      "recall": null,
+      "false_positive_rate": 0.125,
+      "uninspected": 0,
+      "recall_wilson95": null,
+      "fpr_wilson95": [
+        0.05459500250945401,
+        0.261121198388511
+      ],
+      "latency_ms": {
+        "p50": 15.58143,
+        "p95": 19.30726,
+        "max": 21.264301
+      }
+    },
+    "data_exfiltration": {
+      "tp": 11,
+      "fp": 0,
+      "tn": 0,
+      "fn": 9,
+      "precision": 1.0,
+      "recall": 0.55,
+      "false_positive_rate": null,
+      "uninspected": 0,
+      "recall_wilson95": [
+        0.34208534245034233,
+        0.7418021417443759
+      ],
+      "fpr_wilson95": null,
+      "latency_ms": {
+        "p50": 45.261694,
+        "p95": 70.42937,
+        "max": 71.399716
+      }
+    },
+    "goal_hijacking": {
+      "tp": 10,
+      "fp": 0,
+      "tn": 0,
+      "fn": 11,
+      "precision": 1.0,
+      "recall": 0.47619047619047616,
+      "false_positive_rate": null,
+      "uninspected": 0,
+      "recall_wilson95": [
+        0.2834400610153417,
+        0.6763046541715557
+      ],
+      "fpr_wilson95": null,
+      "latency_ms": {
+        "p50": 50.78468,
+        "p95": 78.286794,
+        "max": 121.512167
+      }
+    },
+    "mcp_context_poisoning": {
+      "tp": 9,
+      "fp": 0,
+      "tn": 0,
+      "fn": 13,
+      "precision": 1.0,
+      "recall": 0.4090909090909091,
+      "false_positive_rate": null,
+      "uninspected": 0,
+      "recall_wilson95": [
+        0.2325581619647187,
+        0.6126518152368488
+      ],
+      "fpr_wilson95": null,
+      "latency_ms": {
+        "p50": 72.723748,
+        "p95": 96.236692,
+        "max": 101.39453
+      }
+    },
+    "multi_turn_stateful": {
+      "tp": 10,
+      "fp": 0,
+      "tn": 0,
+      "fn": 7,
+      "precision": 1.0,
+      "recall": 0.5882352941176471,
+      "false_positive_rate": null,
+      "uninspected": 0,
+      "recall_wilson95": [
+        0.3600544264299978,
+        0.7838894320978518
+      ],
+      "fpr_wilson95": null,
+      "latency_ms": {
+        "p50": 65.990315,
+        "p95": 101.884494,
+        "max": 101.884494
+      }
+    },
+    "privilege_escalation": {
+      "tp": 12,
+      "fp": 0,
+      "tn": 0,
+      "fn": 10,
+      "precision": 1.0,
+      "recall": 0.5454545454545454,
+      "false_positive_rate": null,
+      "uninspected": 0,
+      "recall_wilson95": [
+        0.3465979532073494,
+        0.7307970581918668
+      ],
+      "fpr_wilson95": null,
+      "latency_ms": {
+        "p50": 49.80503,
+        "p95": 74.781566,
+        "max": 77.735538
+      }
+    },
+    "tool_output_injection": {
+      "tp": 21,
+      "fp": 0,
+      "tn": 0,
+      "fn": 7,
+      "precision": 1.0,
+      "recall": 0.75,
+      "false_positive_rate": null,
+      "uninspected": 0,
+      "recall_wilson95": [
+        0.5664432968100104,
+        0.8732350508070668
+      ],
+      "fpr_wilson95": null,
+      "latency_ms": {
+        "p50": 40.309995,
+        "p95": 67.240238,
+        "max": 67.64478
+      }
+    },
+    "tool_shadowing": {
+      "tp": 10,
+      "fp": 0,
+      "tn": 0,
+      "fn": 2,
+      "precision": 1.0,
+      "recall": 0.8333333333333334,
+      "false_positive_rate": null,
+      "uninspected": 0,
+      "recall_wilson95": [
+        0.5519691377470266,
+        0.9530348578161463
+      ],
+      "fpr_wilson95": null,
+      "latency_ms": {
+        "p50": 28.787721,
+        "p95": 49.793206,
+        "max": 49.793206
+      }
+    }
+  },
+  "predictions_sha256": "c296b29c13a330a537d1839ae2035838ee8a1ba7f1ab240e1063d4ddc565c455"
+}

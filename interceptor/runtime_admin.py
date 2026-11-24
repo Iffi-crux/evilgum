@@ -1,0 +1,286 @@
+"""Tenant-scoped operator API for approvals and containment."""
+import json
+from fastapi import APIRouter, Request, HTTPException
+from fastapi.responses import JSONResponse
+
+
+def create_runtime_admin(deps):
+    router = APIRouter(prefix="/admin/security")
+
+    def runtime():
+        if deps.runtime_security is None or deps.audit is None:
+            raise HTTPException(503, "Runtime security and audit must be enabled")
+        return deps.runtime_security
+
+    def identities():
+        if deps.identity_registry is None or deps.audit is None:
+            raise HTTPException(503, "Identity lifecycle and audit must be enabled")
+        return deps.identity_registry
+
+    async def body(request, required, optional=()):
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 32768:
+                raise HTTPException(413, "Operator request too large")
+        try:
+            value = json.loads(raw)
+            if not isinstance(value, dict) or not set(required) <= set(value) or set(value) - set(required) - set(optional):
+                raise ValueError()
+            return value
+        except (ValueError, TypeError):
+            raise HTTPException(400, "Invalid operator request fields")
+
+    def text(value):
+        if not isinstance(value, str) or not value or len(value) > 512:
+            raise HTTPException(400, "Expected a nonempty string of at most 512 characters")
+        return value
+
+    def audit(principal, operation, target):
+        try:
+            deps.audit.append(dict(outcome=operation, tenant=principal.tenant_id,
+                agent=principal.agent_id, target=target))
+        except Exception:
+            raise HTTPException(503, "Audit unavailable; no operator mutation performed")
+
+    def reply(value):
+        return JSONResponse(value, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    @router.post("/callbacks/receipt")
+    async def receipt_callback(request: Request):
+        # Trusted operator/relay authentication is supplied by admin_guard.
+        # The independently pinned receipt signature is still mandatory.
+        service = runtime(); principal = request.state.principal
+        data = await body(request, ("intent_id", "receipt"))
+        intent_id = text(data["intent_id"])
+        receipt = data["receipt"]
+        if not isinstance(receipt, str) or not receipt or len(receipt) > 16384:
+            raise HTTPException(400, "Invalid receipt")
+        if service.receipt_verifier is None:
+            raise HTTPException(503, "Receipt trust is not configured")
+        try:
+            intent = service.outcomes.get(intent_id)
+        except Exception:
+            raise HTTPException(503, "Outcome storage unavailable")
+        if intent is None or intent["tenant"] != principal.tenant_id:
+            raise HTTPException(404, "Intent not found")
+        try:
+            service.receipt_verifier.verify(receipt, intent)
+        except ValueError:
+            raise HTTPException(400, "Receipt rejected")
+        audit(principal, "operator_reconcile_signed_callback", intent_id)
+        try:
+            status = service.reconcile_receipt(intent_id, receipt)
+        except ValueError:
+            raise HTTPException(409, "Receipt conflicts with recorded outcome")
+        except Exception:
+            # A commit may precede an evidence failure. Retry only this receipt,
+            # never the provider action; durable event IDs deduplicate delivery.
+            raise HTTPException(503, "Reconciliation uncertain; retry receipt only, not the action")
+        return reply({"status": status, "intent_id": intent_id})
+
+    @router.post("/approvals")
+    async def issue(request: Request):
+        service = runtime(); principal = request.state.principal
+        data = await body(request, ("agent", "tool", "arguments"), ("ttl_seconds",))
+        agent, tool = text(data["agent"]), text(data["tool"])
+        decision = service.policy.authorize(principal.tenant_id, agent, tool, data["arguments"])
+        if not decision.allowed:
+            raise HTTPException(403, "Action is not granted by policy")
+        ttl = data.get("ttl_seconds", 300)
+        if type(ttl) is not int or not 1 <= ttl <= 3600:
+            raise HTTPException(400, "TTL must be an integer from 1 to 3600 seconds")
+        audit(principal, "operator_issue_approval", tool)
+        result = service.approvals.issue(tenant=principal.tenant_id, agent=agent, tool=tool,
+            action=decision.action, resources=dict(decision.resources), arguments=data["arguments"],
+            approver=principal.agent_id, ttl_seconds=ttl)
+        return reply(result)
+
+    @router.post("/approvals/{approval_id}/revoke")
+    async def revoke(approval_id: str, request: Request):
+        service = runtime(); principal = request.state.principal
+        text(approval_id)
+        audit(principal, "operator_revoke_approval", approval_id)
+        service.approvals.revoke_for_tenant(approval_id, principal.tenant_id)
+        return reply({"status": "revoked_or_absent"})
+
+    @router.get("/approvals/{approval_id}")
+    async def approval_status(approval_id: str, request: Request):
+        service=runtime(); principal=request.state.principal
+        text(approval_id)
+        audit(principal,'operator_read_approval',approval_id)
+        try:
+            result=service.approvals.status(approval_id,principal.tenant_id)
+        except Exception:
+            raise HTTPException(503,'Approval storage unavailable')
+        if result is None: raise HTTPException(404,'Approval not found')
+        return reply(result)
+
+    @router.post("/approvals/{approval_id}/recover")
+    async def recover_approval(approval_id: str, request: Request):
+        service=runtime(); principal=request.state.principal
+        text(approval_id)
+        data=await body(request,('agent','tool','arguments'))
+        agent,tool=text(data['agent']),text(data['tool'])
+        decision=service.policy.authorize(principal.tenant_id,agent,tool,data['arguments'])
+        if not decision.allowed: raise HTTPException(403,'Action is not granted by current policy')
+        audit(principal,'operator_recover_approval',approval_id)
+        try:
+            result=service.approvals.recover(approval_id,tenant=principal.tenant_id,agent=agent,tool=tool,
+                action=decision.action,resources=dict(decision.resources),arguments=data['arguments'])
+        except ValueError:
+            raise HTTPException(409,'Approval is unavailable for recovery')
+        except Exception:
+            raise HTTPException(503,'Approval recovery uncertain; inspect status before retrying')
+        return reply(result)
+
+    @router.post("/containment")
+    async def contain(request: Request):
+        service = runtime(); principal = request.state.principal
+        data = await body(request, ("kind", "value"))
+        if not isinstance(data["kind"], str) or data["kind"] not in {"agent", "tool", "tenant"}:
+            raise HTTPException(400, "Unsupported containment kind")
+        value = text(data["value"])
+        if data["kind"] == "tenant": value = principal.tenant_id
+        audit(principal, "operator_emergency_revoke", data["kind"]+":"+value)
+        service.approvals.emergency_revoke(principal.tenant_id, data["kind"], value)
+        return reply({"status": "containment_active"})
+
+    @router.post("/revocations")
+    async def create_revocation(request: Request):
+        principal = request.state.principal
+        data = await body(request, ("target_type", "target_value"), ("reason",))
+        target_type, target_value = text(data["target_type"]), text(data["target_value"])
+        reason = text(data.get("reason", ""))
+        coordinator = getattr(deps, "revocation_coordinator", None)
+        if coordinator is None and deps.runtime_security is not None:
+            coordinator = getattr(deps.runtime_security, "revocation_coordinator", None)
+        if coordinator is None:
+            raise HTTPException(503, "Revocation coordinator not configured")
+        audit(principal, "operator_create_revocation", f"{target_type}:{target_value}")
+        result = coordinator.revoke(
+            principal.tenant_id, target_type, target_value, reason=reason
+        )
+        return reply({"status": "propagated", **result})
+
+    @router.get("/revocations")
+    async def get_revocations(request: Request):
+        principal = request.state.principal
+        coordinator = getattr(deps, "revocation_coordinator", None)
+        if coordinator is None and deps.runtime_security is not None:
+            coordinator = getattr(deps.runtime_security, "revocation_coordinator", None)
+        if coordinator is None:
+            raise HTTPException(503, "Revocation coordinator not configured")
+        return reply({"revocations": coordinator.list_revocations(principal.tenant_id)})
+
+    @router.post("/identities/{agent}/offboard")
+    async def offboard_identity(agent: str, request: Request):
+        registry = identities(); principal = request.state.principal
+        agent = text(agent)
+        audit(principal, "operator_offboard_identity", agent)
+        registry.offboard(principal.tenant_id, agent)
+        if deps.runtime_security is not None:
+            coordinator = getattr(deps.runtime_security, "revocation_coordinator", None)
+            if coordinator is not None:
+                coordinator.revoke(principal.tenant_id, "agent", agent, reason="operator_offboard_identity")
+            else:
+                deps.runtime_security.approvals.revoke_agent_approvals(principal.tenant_id, agent)
+                deps.runtime_security.delegations.revoke_subject(principal.tenant_id, agent)
+        return reply({"status": "identity_disabled", "agent": agent})
+
+    @router.post("/identities/{agent}/reinstate")
+    async def reinstate_identity(agent: str, request: Request):
+        registry = identities(); principal = request.state.principal
+        agent = text(agent)
+        audit(principal, "operator_reinstate_identity", agent)
+        registry.reinstate(principal.tenant_id, agent)
+        return reply({"status": "identity_enabled_fresh_token_required", "agent": agent})
+
+    @router.post("/delegations")
+    async def delegate(request: Request):
+        service=runtime(); principal=request.state.principal
+        data=await body(request,("agent","session_id","capabilities"),("ttl_seconds",))
+        agent,session=text(data['agent']),text(data['session_id'])
+        capabilities=data['capabilities']; ttl=data.get('ttl_seconds',300)
+        if not isinstance(capabilities,list) or not 1<=len(capabilities)<=32:
+            raise HTTPException(400,"Expected 1..32 concrete capabilities")
+        for capability in capabilities: text(capability)
+        if type(ttl) is not int or not 1<=ttl<=3600:
+            raise HTTPException(400,"Invalid delegation TTL")
+        audit(principal,'operator_issue_delegation',agent)
+        token=service.delegations.issue_root(tenant=principal.tenant_id,subject=agent,session_id=session,capabilities=capabilities,ttl_seconds=ttl)
+        return reply({'token':token,'delegation_id':service.delegations.verify(token)['id'],'expires_in':ttl})
+
+    @router.post('/delegations/{delegation_id}/revoke')
+    async def revoke_delegation(delegation_id: str, request: Request):
+        service=runtime(); principal=request.state.principal
+        text(delegation_id)
+        audit(principal,'operator_revoke_delegation',delegation_id)
+        service.delegations.revoke_for_tenant(delegation_id,principal.tenant_id)
+        return reply({'status':'revoked_or_absent'})
+
+    @router.post('/audit/export')
+    async def export_audit(request: Request):
+        principal=request.state.principal
+        if deps.audit_governance is None or deps.audit is None:
+            raise HTTPException(503,'Audit governance is not configured')
+        data=await body(request,(),('after_seq','limit','outcomes'))
+        audit(principal,'operator_export_audit','tenant:'+principal.tenant_id)
+        try:
+            envelope=deps.audit_governance.export(principal.tenant_id,
+                after_seq=data.get('after_seq',-1),limit=data.get('limit',500),
+                outcomes=data.get('outcomes'))
+        except ValueError as exc:
+            raise HTTPException(400,str(exc))
+        except Exception:
+            raise HTTPException(503,'Audit evidence export unavailable')
+        return reply(envelope)
+
+    @router.post('/lineage/export')
+    async def export_lineage(request: Request):
+        principal=request.state.principal
+        service=runtime()
+        if service.call_graph is None:
+            raise HTTPException(503,'Call graph proof is not configured')
+        data=await body(request,('intent_id',))
+        intent_id=text(data['intent_id'])
+        audit(principal,'operator_export_lineage',intent_id)
+        try:
+            envelope=service.call_graph.export(principal.tenant_id,intent_id)
+        except ValueError as exc:
+            raise HTTPException(404,str(exc))
+        except Exception:
+            raise HTTPException(503,'Call graph export unavailable')
+        return reply(envelope)
+
+    @router.get('/inventory/{view}')
+    async def inventory(view: str, request: Request):
+        principal = request.state.principal
+        if deps.inventory is None or deps.audit is None:
+            raise HTTPException(503, 'Inventory and audit must be enabled')
+        params = request.query_params
+        if set(params) - {'after_seq', 'limit', 'agent', 'tool', 'action', 'status'} or len(params.multi_items()) != len(params):
+            raise HTTPException(400, 'Invalid inventory query fields')
+        audit(principal, 'operator_read_inventory', view)
+        try:
+            data = deps.inventory.query(principal.tenant_id, view,
+                after_seq=int(params.get('after_seq', '0')), limit=int(params.get('limit', '50')),
+                **{key: params[key] for key in ('agent', 'tool', 'action', 'status') if key in params})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception:
+            raise HTTPException(503, 'Inventory unavailable')
+        return reply(data)
+
+    return router
+
+
+def operator_page():
+    from pathlib import Path
+    import secrets
+    from fastapi.responses import HTMLResponse
+    nonce = secrets.token_urlsafe(24)
+    html = (Path(__file__).parent / "assets" / "operator.html").read_text(encoding="utf-8")
+    return HTMLResponse(html.replace("__NONCE__", nonce), headers={
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"})
