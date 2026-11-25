@@ -2,9 +2,13 @@
 
 This intentionally supports a documented subset of draft 2020-12. References,
 regexes and formats are rejected, not flattened or fetched from the network.
+Lowercase vendor extension keys (``x-...``, for example GitHub's
+``x-mcp-header``) are annotations: never interpreted, never traversed as
+schemas, and still covered by the tool's schema pin.
 """
 from copy import deepcopy
 import math
+import re
 from jsonschema import Draft202012Validator
 
 SCALARS = {'type', 'enum', 'const', 'required', 'minimum', 'maximum',
@@ -15,6 +19,7 @@ SCALARS = {'type', 'enum', 'const', 'required', 'minimum', 'maximum',
 CHILDREN = {'items', 'additionalProperties', 'not', 'if', 'then', 'else'}
 LISTS = {'allOf', 'anyOf', 'oneOf', 'prefixItems'}
 DIALECT = 'https://json-schema.org/draft/2020-12/schema'
+VENDOR_EXTENSION = re.compile(r'x-[a-z0-9]+(?:-[a-z0-9]+)*')
 
 
 def bounded_json(value, *, budget=4096, depth=24):
@@ -49,7 +54,7 @@ def compile_input_schema(schema):
         if not isinstance(node, dict):
             raise ValueError('Invalid input schema')
         for key, value in node.items():
-            if key in SCALARS:
+            if key in SCALARS or VENDOR_EXTENSION.fullmatch(key):
                 continue
             if key == '$schema':
                 if value != DIALECT:

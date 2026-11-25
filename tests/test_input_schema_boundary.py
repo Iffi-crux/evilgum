@@ -70,3 +70,41 @@ def test_nested_constraints_and_complexity_bounds():
         nested = {'items': nested}
     with pytest.raises(ValueError):
         compile_input_schema(nested)
+
+
+def _github_style_tool():
+    # Shape of GitHub's MCP tools: owner/repo carry the x-mcp-header extension.
+    tool = copy.deepcopy(TOOL)
+    tool['inputSchema']['properties']['workspace']['x-mcp-header'] = 'Owner'
+    return tool
+
+
+def test_vendor_extension_annotation_is_accepted_and_constraints_still_enforced():
+    tool = _github_style_tool()
+    lock = SchemaLock({tool['name']: compute_hash(tool)})
+    assert lock.check(tool).ok
+    validator = compile_input_schema(tool['inputSchema'])
+    assert accepts(validator, {'workspace': 'approved', 'amount': 3})
+    assert not accepts(validator, {'workspace': 'other', 'amount': 3})
+    assert not accepts(validator, {'workspace': 'approved', 'amount': 11})
+
+
+def test_vendor_extension_value_is_inert_not_a_schema():
+    # A schema or regex hidden inside an extension value is never applied or fetched.
+    schema = {'type': 'string', 'x-hidden': {'$ref': 'http://169.254.169.254/', 'pattern': '(a+)+$'}}
+    validator = compile_input_schema(schema)
+    assert accepts(validator, 'aaaaaaaaaaaaaaaaaaaaaaaa!') and not accepts(validator, 3)
+
+
+@pytest.mark.parametrize('key', ['X-Mcp-Header', 'x_mcp_header', 'x-', 'x--header', 'xmcp', 'x-mcp-header-'])
+def test_only_lowercase_x_dash_extension_keys_are_accepted(key):
+    with pytest.raises(ValueError, match='Unsupported schema keyword'):
+        compile_input_schema({'type': 'string', key: 'Owner'})
+
+
+def test_vendor_extension_change_is_schema_drift():
+    tool = _github_style_tool()
+    lock = SchemaLock({tool['name']: compute_hash(tool)})
+    assert lock.check(tool).ok
+    tool['inputSchema']['properties']['workspace']['x-mcp-header'] = 'Other'
+    assert not lock.check(tool).ok
