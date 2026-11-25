@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import re
 
 from fastapi import HTTPException, Request
@@ -244,7 +245,13 @@ async def forward_json(client, cfg, message, *, protocol_version=LEGACY_VERSION,
                 if upstream_session is not None and received_session != upstream_session:
                     raise ValueError('Upstream session identifier changed')
                 if upstream_session is None and not allow_session_creation:
-                    raise ValueError('Stateful upstreams are unsupported')
+                    if outgoing.get("method") != "initialize":
+                        raise ValueError('Stateful upstreams are unsupported')
+                    # Some servers (for example GitHub's) issue a session at
+                    # initialize yet serve requests without it. Never send it;
+                    # close it below. A server that truly needs it fails closed
+                    # on the next request.
+                    advisory_session.append(received_session)
                 if allow_session_creation and session_out is not None:
                     session_out.append(received_session)
             if "id" not in outgoing:
@@ -291,4 +298,14 @@ async def forward_json(client, cfg, message, *, protocol_version=LEGACY_VERSION,
             if allow_session_creation and not received_session:
                 raise ValueError('Upstream did not create a session')
             return payload
-    return await asyncio.wait_for(exchange(), timeout=cfg.mcp_upstream_timeout_seconds)
+    advisory_session = []
+    try:
+        return await asyncio.wait_for(exchange(), timeout=cfg.mcp_upstream_timeout_seconds)
+    finally:
+        if advisory_session:
+            from interceptor.upstream_sessions import close_upstream_session
+            try:
+                await close_upstream_session(client, cfg, advisory_session[0])
+            except Exception:
+                # The identifier is never reused or exposed; the upstream expires it.
+                logging.getLogger(__name__).warning('Unused upstream session could not be closed')

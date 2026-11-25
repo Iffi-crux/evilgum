@@ -36,7 +36,7 @@ async def close_upstream_session(client, cfg, session):
         response = await client.delete(cfg.upstream_url,
             headers={'MCP-Session-Id': session, 'MCP-Protocol-Version': '2025-11-25', 'Cookie': ''},
             follow_redirects=False)
-        if response.status_code not in (200, 202, 204, 404):
+        if response.status_code not in (200, 202, 204, 404, 405):
             raise RuntimeError('Upstream session cleanup failed')
 
 
