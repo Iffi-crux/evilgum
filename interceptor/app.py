@@ -285,6 +285,11 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         workloads=workloads,
         project_trust=project_trust if hasattr(project_trust,'check') else None,
     )
+    # Approved flow exceptions are parsed strictly by load_policy; each must
+    # also name tools that carry an approved schema pin (fail closed).
+    for rule in cfg.flow_exceptions:
+        if any(tool not in deps.schema_lock.locks for tool in (rule.sink_tool, rule.source_tool)):
+            raise RuntimeError("Flow exception names a tool without an approved schema pin")
     from interceptor.mode_policy import configured_mode_policy
     deps.mode_policy = configured_mode_policy(os.environ, cfg, deps, data_dir / "security.db")
     deps.schema_lock.bind_state(state)
@@ -335,7 +340,9 @@ def build_production_app(*, verifier_factory=JwtVerifier):
             await init_db()
             deps.waf.analyzer.find("Startup health check")
             await r_rate.ping()
-            deps.audit.append({"outcome": "startup", "policy": "durable-coarse"})
+            deps.audit.append({"outcome": "startup", "policy": "durable-coarse",
+                               **({"flow_exceptions": [rule.as_dict() for rule in cfg.flow_exceptions]}
+                                  if cfg.flow_exceptions else {})})
             (data_dir / "initialized.json").write_text('{"initialized":true}')
             yield
         finally:
