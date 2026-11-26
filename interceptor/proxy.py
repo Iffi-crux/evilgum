@@ -33,7 +33,8 @@ from interceptor.rbac import RbacEngine
 from interceptor.rate_limiter import RedisTokenBucketRateLimiter
 from interceptor.schema_lock import SchemaLock
 from interceptor.egress_guard import EgressGuard
-from interceptor.mcp_transport import validate_headers, validate_message, forward_json
+from interceptor.mcp_transport import (validate_headers, validate_message, forward_json,
+                                       LIST_METHODS, RESOURCE_PROMPT_METHODS)
 from mesh.semantic_waf import SemanticWaf
 from mesh.sidecar import MacaroonEvaluator, SecurityError
 
@@ -53,10 +54,30 @@ E_ACTION = -32006
 
 
 # AG-19: only known JSON-RPC / MCP methods are mediated; anything else fails closed.
+# Read-only resources/prompts are mediated by approval pins; subscriptions,
+# sampling, elicitation and other server-initiated requests stay denied.
 KNOWN_METHODS = {
     "initialize", "ping", "tools/list", "tools/call",
     "notifications/initialized", "notifications/cancelled",
-}
+} | RESOURCE_PROMPT_METHODS
+
+# Requests whose results are data from the upstream: taint sources, always.
+SOURCE_READ_METHODS = frozenset({"resources/read", "prompts/get"})
+MAX_READ_CONTENTS = 100
+MAX_PROMPT_MESSAGES = 100
+
+
+def _approved_features(deps) -> Dict[str, bool]:
+    capabilities = getattr(deps.schema_lock, "capabilities", None)
+    try:
+        return capabilities() if callable(capabilities) else {}
+    except Exception:
+        return {}
+
+
+def _read_target(element) -> Any:
+    params = _params(element)
+    return params.get("uri") if element.get("method") == "resources/read" else params.get("name")
 
 
 def fault(req_id: Any, code: int, message: str) -> Dict[str, Any]:
@@ -391,10 +412,61 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
     app.include_router(create_runtime_admin(deps), dependencies=[Depends(admin_guard)])
     app.add_api_route("/operator", operator_page, methods=["GET"], include_in_schema=False)
 
+    async def _authorize_source_read(principal: Principal, el: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """resources/read and prompts/get: approval pin, identity role, bounded
+        arguments. Every decision is audited with the URI or prompt name only."""
+        req_id = el.get("id")
+        method = el["method"]
+        params = _params(el)
+        reading = method == "resources/read"
+        target = _read_target(el)
+        detail = target[:512] if isinstance(target, str) else "invalid"
+        kind = "resource" if reading else "prompt"
+
+        def deny(code: int, reason: str, *, enforce_always: bool = False):
+            record("deny_" + kind, principal, method, code, f"{detail} ({reason})")
+            denial = fault(req_id, code, f"ANTI_GRAVITY_INTERCEPT: {reason}")
+            return denial if enforce_always else blocks(denial)
+
+        if deps.workloads is not None or deps.output_provenance is not None:
+            # Those controls bind every data-bearing call to a tool action.
+            return deny(E_ACTION, f"{kind} access is unavailable with workload or output provenance policy",
+                        enforce_always=True)
+        allowed_keys = {"uri", "_meta"} if reading else {"name", "arguments", "_meta"}
+        if not isinstance(target, str) or not target or set(params) - allowed_keys:
+            return deny(E_INVALID, f"invalid {method} parameters")
+        try:
+            allowed = await deps.rbac.allowed_tools(principal.agent_id, tenant_id=principal.tenant_id)
+        except Exception as exc:
+            logger.error("RBAC store down, failing closed: %s", exc)
+            d = deny(E_RBAC, "Authorization unavailable — denied (fail-closed).")
+            if d is not None:
+                return d
+            allowed = {"*"}
+        if not allowed:
+            # Approved resources/prompts are a workspace grant; an identity with
+            # no active role holds no grant at all.
+            d = deny(E_RBAC, "Unauthorized resource or prompt access.")
+            if d is not None:
+                return d
+        waf_err = deps.waf.inspect_ingress({"uri": target} if reading else (params.get("arguments") or {}))
+        if waf_err:
+            d = deny(E_WAF, waf_err)
+            if d is not None:
+                return d
+        verdict = (deps.schema_lock.readable(target) if reading
+                   else deps.schema_lock.check_prompt_get(target, params.get("arguments")))
+        if not verdict.ok:
+            return deny(E_SCHEMA, verdict.reason)
+        record("allow_" + kind, principal, method, 0, detail)
+        return None
+
     async def _authorize_element(principal: Principal, el: Dict[str, Any], macaroon_token: Optional[str]) -> Optional[Dict[str, Any]]:
         """Run non-stateful checks for one element. Returns a fault dict if denied, else None."""
         req_id = el.get("id")
         method = el.get("method")
+        if method in SOURCE_READ_METHODS:
+            return await _authorize_source_read(principal, el)
         if method != "tools/call":
             return None
         params = _params(el)
@@ -568,7 +640,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         if standard_mcp and parsed.get("method") == "server/discover":
             from interceptor.mcp_transport import discovery_response
             record("protocol_discovery", principal, None, 0, protocol_version)
-            return JSONResponse(discovery_response(parsed))
+            return JSONResponse(discovery_response(parsed, _approved_features(deps)))
 
         # 2026-07-28 is stateless and has no initialize exchange. When a
         # legacy client uses a modern upstream, EvilGum terminates the legacy
@@ -578,7 +650,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if parsed.get("method") == "initialize":
                 from interceptor.mcp_transport import legacy_initialize_response
                 record("protocol_initialize_bridge", principal, None, 0, protocol_version)
-                return JSONResponse(legacy_initialize_response(parsed))
+                return JSONResponse(legacy_initialize_response(parsed, _approved_features(deps)))
             if parsed.get("method") == "notifications/initialized":
                 record("protocol_initialized_bridge", principal, None, 0, protocol_version)
                 return Response(status_code=202)
@@ -590,8 +662,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             return JSONResponse(fault(None, E_INVALID, "Invalid JSON-RPC envelope"), status_code=400)
 
         # AG-19: reject unknown methods (fail closed) so nothing unmediated is forwarded.
-        # A protocol scope boundary, including in shadow/off mode. Unimplemented
-        # resource/prompt policy must never be advertised as protected traffic.
+        # A protocol scope boundary, including in shadow/off mode. Resources and
+        # prompts are limited to the read-only, approval-pinned methods.
         for el in elements:
             if el.get("method") not in KNOWN_METHODS:
                 return JSONResponse(fault(el.get("id"), E_INVALID,
@@ -599,10 +671,10 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             # The gateway always returns the complete approved tool list and
             # never issues a cursor, so any client cursor is invalid (MCP:
             # -32602). It is refused, never forwarded to steer upstream paging.
-            if el.get("method") == "tools/list" and _params(el).get("cursor") is not None:
+            if el.get("method") in LIST_METHODS and _params(el).get("cursor") is not None:
                 return JSONResponse(fault(el.get("id"), -32602,
-                    "Invalid params: tools/list pagination cursors are not accepted; "
-                    "the complete tool list is returned without a cursor."), status_code=400)
+                    f"Invalid params: {el.get('method')} pagination cursors are not accepted; "
+                    "the complete approved list is returned without a cursor."), status_code=400)
 
         if deps.workloads is not None:
             if is_batch:
@@ -648,6 +720,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
 
         # Pass 2: taint gate for tool_call elements, in order, under one session lock.
         tool_calls = [e for e in elements if e.get("method") == "tools/call"]
+        source_reads = [e for e in elements if e.get("method") in SOURCE_READ_METHODS]
         if deps.output_provenance is not None and tool_calls and (is_batch or len(elements) != 1):
             return JSONResponse(fault(None, E_ACTION, "Output provenance requires single-call dispatch."), status_code=400)
         safe_fetch_plan = None
@@ -679,12 +752,19 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         if standard_mcp and OFF:
             for el in tool_calls:
                 enforce_oauth_tool_scope(principal, _params(el).get("name", ""))
-        if tool_calls and not OFF:
+        if (tool_calls or source_reads) and not OFF:
             try:
                 lock_cm = deps.taint.get_lock(session_id)
                 async with lock_cm:
                     denied_el = None
-                    for el in tool_calls:
+                    for el in elements:
+                        if el.get("method") in SOURCE_READ_METHODS:
+                            # Resource contents and prompt messages are upstream
+                            # data: the session is tainted before dispatch.
+                            await deps.taint.mark_tainted(session_id)
+                            continue
+                        if el.get("method") != "tools/call":
+                            continue
                         params = _params(el)
                         name = params.get("name", "")
                         lock = getattr(deps, "schema_lock", None)
@@ -779,7 +859,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 if deps.upstream_sessions is None:
                     rpc_resp = await forward_json(deps.http_client, cfg, parsed, protocol_version=protocol_version,
                         gateway_attestation=gateway_attestation,
-                        receipt_out=provider_receipts if runtime_intent is not None else None)
+                        receipt_out=provider_receipts if runtime_intent is not None else None,
+                        approved=_approved_features(deps))
                 else:
                     from interceptor.upstream_sessions import SessionCleanupPending, close_upstream_session
                     async def close_upstream(sid):
@@ -790,7 +871,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                             response = await forward_json(deps.http_client, cfg, parsed, protocol_version=protocol_version,
                                 gateway_attestation=gateway_attestation,
                                 receipt_out=provider_receipts if runtime_intent is not None else None,
-                                upstream_session=sid, allow_session_creation=creating, session_out=observed)
+                                upstream_session=sid, allow_session_creation=creating, session_out=observed,
+                                approved=_approved_features(deps))
                             if creating and (not isinstance(response, dict) or 'result' not in response):
                                 raise ValueError('Upstream initialization failed')
                             return response, observed[0] if observed else None
@@ -872,6 +954,12 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     if r and isinstance(r, dict) and "result" in r:
                         await deps.taint.capture_source_output(session_id, r["result"],
                                                                _params(el).get("arguments"))
+            for el in source_reads:
+                r = by_id.get(el.get("id"))
+                if r and isinstance(r, dict) and "result" in r:
+                    echoed = ({"uri": _params(el).get("uri")} if el["method"] == "resources/read"
+                              else _params(el).get("arguments"))
+                    await deps.taint.capture_source_output(session_id, r["result"], echoed)
 
         out = []
         for response in resp_list:
@@ -881,7 +969,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             original = next((el for el in elements if "id" in el and isinstance(response, dict)
                              and el["id"] == response.get("id")), None)
             tool_name = (_params(original).get("name") if original and method == "tools/call" else None)
-            out.append(await self_post_process(response, principal, deps, cfg, dispatch_alert, method, tool_name))
+            out.append(await self_post_process(response, principal, deps, cfg, dispatch_alert, method, tool_name,
+                                               _params(original) if original else None))
         if output_observation is not None and len(out) == 1 and isinstance(out[0].get("result"), dict):
             result = out[0]["result"]
             metadata = result.get("_meta")
@@ -960,15 +1049,87 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
     return app
 
 
+async def _filter_listing(rpc_resp, principal, deps, dispatch_alert, method):
+    """resources/list, resources/templates/list, prompts/list: approved and
+    pin-matching items only. An approved item whose definition drifted
+    quarantines it and denies the listing, exactly like a drifted tool."""
+    key, _, noun = LIST_METHODS[method]
+    result = rpc_resp.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get(key), list):
+        return fault(rpc_resp.get("id"), E_SCHEMA, f"Invalid upstream {noun} listing")
+    if result.pop("nextCursor", None) is not None:
+        return fault(rpc_resp.get("id"), E_UPSTREAM, f"Paginated upstream {noun} listing is unsupported here")
+    try:
+        allowed = await deps.rbac.allowed_tools(principal.agent_id, tenant_id=principal.tenant_id)
+    except Exception:
+        allowed = set()  # fail closed: list nothing
+    check = {"resources/list": deps.schema_lock.check_resource,
+             "resources/templates/list": deps.schema_lock.check_template,
+             "prompts/list": deps.schema_lock.check_prompt}[method]
+    filtered, denial = [], None
+    for item in result[key]:
+        verdict = check(item)
+        if verdict is None:
+            continue  # not approved: hidden, never readable
+        if not verdict.ok:
+            dispatch_alert("SchemaDriftRugPull", verdict.reason)
+            denial = fault(rpc_resp.get("id"), E_SCHEMA, f"ANTI_GRAVITY_INTERCEPT: {verdict.reason}")
+            continue
+        filtered.append(item)
+    if denial is not None:
+        return denial
+    result[key] = filtered if allowed and deps.workloads is None and deps.output_provenance is None else []
+    if "cacheScope" in result:
+        # The filtered listing is specific to this principal's approvals.
+        result.update(cacheScope="private", ttlMs=0)
+    return rpc_resp
+
+
+def _check_read_result(rpc_resp, deps, method, request_params) -> Optional[Dict[str, Any]]:
+    """Structural bounds on resources/read and prompts/get results. Contents
+    for any URI that is not itself readable are refused, never forwarded."""
+    result = rpc_resp.get("result")
+    req_id = rpc_resp.get("id")
+    if method == "resources/read":
+        contents = result.get("contents") if isinstance(result, dict) else None
+        if not isinstance(contents, list) or len(contents) > MAX_READ_CONTENTS:
+            return fault(req_id, E_SCHEMA, "Invalid upstream resources/read result")
+        requested = (request_params or {}).get("uri")
+        for item in contents:
+            if (not isinstance(item, dict) or not isinstance(item.get("uri"), str)
+                    or ("text" in item) == ("blob" in item)
+                    or not isinstance(item.get("text", item.get("blob")), str)):
+                return fault(req_id, E_SCHEMA, "Invalid upstream resource contents")
+            if item["uri"] != requested and not deps.schema_lock.readable(item["uri"]).ok:
+                return fault(req_id, E_SCHEMA,
+                             "ANTI_GRAVITY_INTERCEPT: Resource contents outside the approved resources withheld.")
+        return None
+    messages = result.get("messages") if isinstance(result, dict) else None
+    if not isinstance(messages, list) or len(messages) > MAX_PROMPT_MESSAGES:
+        return fault(req_id, E_SCHEMA, "Invalid upstream prompts/get result")
+    for message in messages:
+        if (not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
+                or not isinstance(message.get("content"), (dict, list))):
+            return fault(req_id, E_SCHEMA, "Invalid upstream prompt message")
+    return None
+
+
 async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps: Deps,
                             cfg: PolicyConfig, dispatch_alert, method: Optional[str] = None,
-                            tool_name: Optional[str] = None) -> Dict[str, Any]:
+                            tool_name: Optional[str] = None,
+                            request_params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if not isinstance(rpc_resp, dict):
         return rpc_resp
     if "error" in rpc_resp:
         return deps.egress.sanitize_error(rpc_resp)
 
     result = rpc_resp.get("result")
+    if method in ("resources/list", "resources/templates/list", "prompts/list"):
+        return await _filter_listing(rpc_resp, principal, deps, dispatch_alert, method)
+    if method in SOURCE_READ_METHODS:
+        denial = _check_read_result(rpc_resp, deps, method, request_params)
+        if denial is not None:
+            return denial
     # tools/list: schema-lock (AG-07) + RBAC filtering, in a single pass.
     if method == "tools/list":
         if not isinstance(result, dict) or not isinstance(result.get("tools"), list):

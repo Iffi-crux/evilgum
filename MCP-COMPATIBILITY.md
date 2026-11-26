@@ -1,7 +1,8 @@
 # MCP compatibility matrix
 
-EvilGum implements a deliberately bounded, tools-only HTTP profile. It
-does not advertise protocol features it cannot inspect and enforce.
+EvilGum implements a deliberately bounded HTTP profile: tools, plus read-only
+resources and prompts that were explicitly approved. It does not advertise
+protocol features it cannot inspect and enforce.
 
 ## Client and upstream matrix
 
@@ -21,13 +22,16 @@ supported-version list.
 
 | Protocol | Methods |
 |---|---|
-| 2025-11-25 | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` |
-| 2026-07-28 | `server/discover`, `ping`, `tools/list`, `tools/call` |
+| 2025-11-25 | `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get` |
+| 2026-07-28 | `server/discover`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get` |
 
 Modern requests must carry matching `MCP-Protocol-Version` and
 `params._meta[io.modelcontextprotocol/protocolVersion]` values, a per-request
 client-capabilities object, and a string or integer request ID. Discovery is
-answered by EvilGum and advertises only the tools capability. Modern
+answered by EvilGum and advertises the tools capability, plus `resources`
+(`subscribe` and `listChanged` false) or `prompts` (`listChanged` false) only
+when at least one resource or prompt is approved (and, for a legacy upstream,
+also offered by it). Modern
 `tools/list` results use private, zero-duration caching when adapted from a
 legacy upstream. Authorization headers, origins, session IDs and client
 credentials are never forwarded.
@@ -41,11 +45,32 @@ SSE subset was deployed on 10 November 2026 and tested with the official Python
 SDK against a stateless SSE upstream. A specific customer's server still requires
 its own acceptance test.
 
-Batches, stateful sessions, replay cursors, tasks, resources,
-prompts, sampling, elicitation, input-required continuations, server-initiated
+Batches, stateful sessions, replay cursors, tasks, resource subscriptions,
+completions, sampling, elicitation, roots, input-required continuations, server-initiated
 requests, cancellation and arbitrary methods are outside this security profile
 and fail closed. `/rpc` is a development compatibility endpoint and is disabled
 in production.
+
+## Resources and prompts
+
+Nothing is readable or retrievable by default. The schema lock
+(`mcp-lock.json`) approves prompts (`"prompts": {name: sha256}`), exact resource
+URIs (`"resources"`) and resource templates (`"resourceTemplates"`), each pinned
+by the hash of its listed definition (`interceptor/resource_policy.py`). Listings
+are merged across upstream pages with the tools bounds and filtered to approved,
+pin-matching items; a drifted approved item is quarantined (durably) and the
+listing is refused, as for tools. `prompts/get` requires an observed approved
+prompt and string arguments limited to the declared names (required ones
+present, 4 KiB each, 16 KiB total). `resources/read` requires an observed exact
+URI, or an expansion of an observed approved template: RFC 6570 level-1 `{var}`
+only, each value one path-safe segment (no `/`, `\`, `?`, `#`, `..`, control
+characters or percent-encoded separators); `file:`, `data:` and similar local or
+inline schemes are reachable only by exact approval. Contents for any other URI
+are withheld. Results are taint sources (coarse: the session is tainted; value:
+contents and prompt messages are fingerprinted) and pass egress inspection.
+Every read/get decision is audited with the URI or prompt name, never content.
+Resource and prompt access is refused when workload policy or output provenance
+is enabled, since those bind every data-bearing call to a tool action.
 
 ## Tool-schema profile
 

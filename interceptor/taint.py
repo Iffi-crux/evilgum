@@ -230,28 +230,60 @@ def _source_payload(result):
     texts, resource URIs and contents, binary data, structured content,
     annotations and metadata. Anything unrecognized is kept whole.
     """
-    if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+    if not isinstance(result, dict):
+        return result
+    if isinstance(result.get("contents"), list):
+        # resources/read: every text or blob the agent can read is source data.
+        parts = []
+        for item in result["contents"]:
+            if isinstance(item, dict):
+                parts.extend(_resource_parts(item))
+            else:
+                parts.append(item)
+        parts.extend(v for k, v in result.items() if k != "contents")
+        return [part for part in parts if part is not None]
+    if isinstance(result.get("messages"), list):
+        # prompts/get: message contents (one block, or a list of blocks) and
+        # the prompt description; role names are protocol scaffolding.
+        parts = []
+        for message in result["messages"]:
+            if not isinstance(message, dict):
+                parts.append(message)
+                continue
+            content = message.get("content")
+            for item in content if isinstance(content, list) else [content]:
+                parts.extend(_content_parts(item))
+            parts.extend(v for k, v in message.items() if k not in ("role", "content"))
+        parts.extend(v for k, v in result.items() if k != "messages")
+        return [part for part in parts if part is not None]
+    if not isinstance(result.get("content"), list):
         return result
     parts = []
     for item in result["content"]:
-        if not isinstance(item, dict):
-            parts.append(item)
-            continue
-        kind = item.get("type")
-        if kind == "text":
-            parts.extend([item.get("text"), item.get("annotations")])
-        elif kind == "resource" and isinstance(item.get("resource"), dict):
-            res = item["resource"]
-            parts.extend([res.get("uri"), res.get("text"), res.get("blob"), res.get("_meta"), item.get("annotations")])
-            parts.extend(v for k, v in res.items() if k not in ("uri", "text", "blob", "_meta", "mimeType"))
-        elif kind in ("image", "audio"):
-            parts.extend([item.get("data"), item.get("annotations")])
-        elif kind == "resource_link":
-            parts.extend(item.get(k) for k in ("uri", "name", "title", "description", "annotations"))
-        else:
-            parts.append(item)
+        parts.extend(_content_parts(item))
     parts.extend(v for k, v in result.items() if k not in ("content", "isError"))
     return [part for part in parts if part is not None]
+
+
+def _resource_parts(res, annotations=None):
+    parts = [res.get("uri"), res.get("text"), res.get("blob"), res.get("_meta"), annotations]
+    parts.extend(v for k, v in res.items() if k not in ("uri", "text", "blob", "_meta", "mimeType"))
+    return parts
+
+
+def _content_parts(item):
+    if not isinstance(item, dict):
+        return [item]
+    kind = item.get("type")
+    if kind == "text":
+        return [item.get("text"), item.get("annotations")]
+    if kind == "resource" and isinstance(item.get("resource"), dict):
+        return _resource_parts(item["resource"], item.get("annotations"))
+    if kind in ("image", "audio"):
+        return [item.get("data"), item.get("annotations")]
+    if kind == "resource_link":
+        return [item.get(k) for k in ("uri", "name", "title", "description", "annotations")]
+    return [item]
 
 
 def _key_texts(value, skip_top=frozenset(), _top=True):
