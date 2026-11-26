@@ -17,7 +17,8 @@ Two modes, selected by cfg.taint_mode:
      positives. No competitor documents this.
 
 Value mode also fingerprints bounded common transformations (base64, URL-safe
-base64, hex and URL quoting) and concatenated token chunks. This is deterministic
+base64, hex and URL quoting) of single tokens and whole values, and concatenated
+token chunks in plain form. This is deterministic
 tracking, not semantic proof: encryption, lossy transforms, model paraphrase and
 unknown codecs remain outside its coverage. Coarse mode remains available for
 high-risk environments.
@@ -74,13 +75,26 @@ class TaintEngine:
 
     # ---- value-level fingerprints (R9) ----
     def _fingerprints(self, value: Any, skip_top=frozenset()) -> Set[str]:
+        """Fingerprints of a value. Source replies and sink arguments use the
+        same rules, so matching is symmetric.
+
+        Encoded variants (base64, URL-safe base64, hex, URL quoting) are added
+        for single tokens, the parts of a "key=value" token, key names and each
+        whole string scalar. Joined windows of consecutive tokens are added in
+        plain form only: they exist to catch a secret split across adjacent
+        tokens, and encoding every window multiplied the count fivefold, which
+        saturated the budget on ordinary file reads. An encoded token or whole
+        value in a sink still matches because its encoded text is itself a
+        plain token or scalar there. Above taint_max_tokens the set carries the
+        saturation marker (fail closed), never a silently truncated set.
+        """
         out: Set[str] = set()
         scalars = list(_scalar_texts(value))
         tokens = [tok for scalar in scalars for tok in _TOKEN_RE.findall(scalar)]
         # Consecutive windows recover short chunks without unrelated siblings
         # poisoning the combined value. Keys are scanned separately so metadata
         # does not interrupt a sequence of data values.
-        def candidates():
+        def encoded_candidates():
             yield from tokens
             # "key=value" arrives as one token; the value alone must also match
             # so it cannot leave without its prefix.
@@ -88,6 +102,8 @@ class TaintEngine:
                 if "=" in tok:
                     yield from (part for part in tok.split("=") if part)
             yield from _key_texts(value, skip_top)
+            yield from scalars
+        def window_candidates():
             for start in range(len(tokens)):
                 joined = tokens[start]
                 for end in range(start+1, min(len(tokens), start+16)):
@@ -95,16 +111,24 @@ class TaintEngine:
                     if len(joined) > 512:
                         break
                     yield joined
-        for tok in candidates():
-            if len(tok) >= self.cfg.taint_min_token_len:
-                raw=tok.encode("utf-8")
-                variants={tok, base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode().rstrip("="), raw.hex(), quote(tok,safe="")}
-                for variant in sorted(variants):
-                    out.add(hashlib.sha256(variant.encode("utf-8")).hexdigest()[:16])
-                    if len(out) >= self.cfg.taint_max_tokens:
-                        out.remove(sorted(out)[0])
-                        out.add(_SATURATED)
-                        return out
+        min_len, budget = self.cfg.taint_min_token_len, self.cfg.taint_max_tokens
+        def add(variants) -> bool:
+            for variant in sorted(variants):
+                out.add(hashlib.sha256(variant.encode("utf-8")).hexdigest()[:16])
+                if len(out) >= budget:
+                    out.remove(sorted(out)[0])
+                    out.add(_SATURATED)
+                    return False
+            return True
+        for tok in encoded_candidates():
+            if len(tok) >= min_len:
+                raw = tok.encode("utf-8")
+                if not add({tok, base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode().rstrip("="),
+                            raw.hex(), quote(tok, safe="")}):
+                    return out
+        for joined in window_candidates():
+            if len(joined) >= min_len and not add((joined,)):
+                return out
         return out
 
     def _source_fingerprints(self, result: Any, request_arguments: Any = None) -> Set[str]:

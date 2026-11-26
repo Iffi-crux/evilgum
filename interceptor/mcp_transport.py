@@ -22,6 +22,11 @@ SUPPORTED_VERSIONS = (MODERN_VERSION, LEGACY_VERSION)
 LEGACY_METHODS = {"initialize", "ping", "tools/list", "tools/call"}
 MODERN_METHODS = {"server/discover", "ping", "tools/list", "tools/call"}
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+# A paginated upstream tools/list is followed by the gateway itself, so clients
+# always receive one complete listing and never an upstream cursor.
+MAX_LIST_PAGES = 10
+MAX_LIST_TOOLS = 100
+MAX_CURSOR_CHARS = 1024
 CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 
 
@@ -161,12 +166,20 @@ def _bridge_response(payload, method, client_version, upstream_version):
     return payload
 
 
+def valid_cursor(value) -> bool:
+    """An opaque pagination cursor: 1..1024 printable ASCII characters."""
+    return (isinstance(value, str) and 1 <= len(value) <= MAX_CURSOR_CHARS
+            and all(32 <= ord(c) <= 126 for c in value))
+
+
 def _validate_upstream_result(payload, method, version):
     if "result" not in payload:
         return
     result = payload["result"]
     if not isinstance(result, dict):
         raise ValueError("Invalid upstream result")
+    if method == "tools/list" and result.get("nextCursor") is not None and not valid_cursor(result["nextCursor"]):
+        raise ValueError("Invalid upstream tools/list cursor")
     if version == MODERN_VERSION:
         if result.get("resultType") != "complete":
             raise ValueError("Unsupported modern MCP result type")
@@ -210,14 +223,79 @@ def _decode_finite_sse(data: bytes):
     return messages[0]
 
 
-async def forward_json(client, cfg, message, *, protocol_version=LEGACY_VERSION,
-                       gateway_attestation=None, receipt_out=None, upstream_session=None,
-                       allow_session_creation=False, session_out=None):
+async def forward_json(client, cfg, message, **options):
     """Return a validated RPC response, or None for an accepted notification.
 
     A total deadline also bounds servers that trickle bytes indefinitely. Limits
-    apply to decoded bytes, including compressed responses.
+    apply to decoded bytes, including compressed responses. A tools/list is
+    followed across upstream pages within one deadline and one size budget.
     """
+    if isinstance(message, dict) and message.get("method") == "tools/list" and "id" in message:
+        return await asyncio.wait_for(_forward_tools_list(client, cfg, message, **options),
+                                      timeout=cfg.mcp_upstream_timeout_seconds)
+    return await _forward_once(client, cfg, message, **options)
+
+
+async def _forward_tools_list(client, cfg, message, **options):
+    """Merge a paginated upstream listing; a single page is returned unchanged.
+
+    Bounds: at most MAX_LIST_PAGES pages and MAX_LIST_TOOLS tools, all pages
+    together within mcp_max_response_bytes, no repeated cursor and no tool name
+    listed twice. Any violation fails closed: a partial listing is never
+    returned, and no upstream cursor ever reaches the client.
+    """
+    if message.get("params", {}).get("cursor") is not None:
+        raise ValueError("Client pagination cursors are unsupported")
+    sizes = []
+    first = await _forward_once(client, cfg, message, size_out=sizes, **options)
+    if not isinstance(first, dict) or "result" not in first:
+        return first
+    result = first["result"]
+    cursor = result.pop("nextCursor", None)
+    if cursor is None:
+        return first
+    # Only the first exchange may observe a session or provider receipt.
+    later = {**options, "receipt_out": None, "allow_session_creation": False, "session_out": None}
+    names, seen, tools, pages = set(), set(), [], 1
+
+    def merge(page_result):
+        if not isinstance(page_result.get("tools"), list):
+            raise ValueError("Invalid paginated tool listing")
+        for tool in page_result["tools"]:
+            name = tool.get("name") if isinstance(tool, dict) else None
+            if not isinstance(name, str):
+                raise ValueError("Invalid paginated tool definition")
+            if name in names:
+                raise ValueError("Upstream listed a tool on more than one page")
+            names.add(name)
+            tools.append(tool)
+        if len(tools) > MAX_LIST_TOOLS:
+            raise ValueError("Upstream tool listing exceeds the tool limit")
+
+    merge(result)
+    while cursor is not None:
+        if cursor in seen:
+            raise ValueError("Upstream repeated a tools/list cursor")
+        seen.add(cursor)
+        pages += 1
+        if pages > MAX_LIST_PAGES:
+            raise ValueError("Upstream tool listing exceeds the page limit")
+        page_message = copy.deepcopy(message)
+        page_message["params"] = {**message.get("params", {}), "cursor": cursor}
+        page = await _forward_once(client, cfg, page_message, size_out=sizes, **later)
+        if sum(sizes) > cfg.mcp_max_response_bytes:
+            raise ValueError("Upstream tool listing exceeds limit")
+        if not isinstance(page, dict) or "result" not in page:
+            raise ValueError("Upstream tool listing could not be completed")
+        cursor = page["result"].get("nextCursor")
+        merge(page["result"])
+    result["tools"] = tools
+    return first
+
+
+async def _forward_once(client, cfg, message, *, protocol_version=LEGACY_VERSION,
+                        gateway_attestation=None, receipt_out=None, upstream_session=None,
+                        allow_session_creation=False, session_out=None, size_out=None):
     upstream_version = cfg.mcp_upstream_protocol_version
     outgoing = _bridge_request(message, protocol_version, upstream_version)
     headers = {"Accept": "application/json, text/event-stream",
@@ -270,6 +348,8 @@ async def forward_json(client, cfg, message, *, protocol_version=LEGACY_VERSION,
                     raise ValueError("Upstream response exceeds limit")
                 chunks.append(chunk)
             body = b"".join(chunks)
+            if size_out is not None:
+                size_out.append(size)
             payload = _decode_finite_sse(body) if content_type == "text/event-stream" else json.loads(body)
             if (not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0"
                     or type(payload.get("id")) is not type(outgoing["id"])

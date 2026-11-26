@@ -596,6 +596,13 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if el.get("method") not in KNOWN_METHODS:
                 return JSONResponse(fault(el.get("id"), E_INVALID,
                     f"ANTI_GRAVITY_INTERCEPT: method '{el.get('method')}' not permitted."), status_code=400)
+            # The gateway always returns the complete approved tool list and
+            # never issues a cursor, so any client cursor is invalid (MCP:
+            # -32602). It is refused, never forwarded to steer upstream paging.
+            if el.get("method") == "tools/list" and _params(el).get("cursor") is not None:
+                return JSONResponse(fault(el.get("id"), -32602,
+                    "Invalid params: tools/list pagination cursors are not accepted; "
+                    "the complete tool list is returned without a cursor."), status_code=400)
 
         if deps.workloads is not None:
             if is_batch:
@@ -966,6 +973,10 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
     if method == "tools/list":
         if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
             return fault(rpc_resp.get("id"), E_SCHEMA, "Invalid upstream tool listing")
+        # The standard transport merges upstream pages before this point. A
+        # cursor left here would expose upstream paging and an incomplete list.
+        if result.pop("nextCursor", None) is not None:
+            return fault(rpc_resp.get("id"), E_UPSTREAM, "Paginated upstream tool listing is unsupported here")
         allowed = await deps.rbac.allowed_tools(principal.agent_id, tenant_id=principal.tenant_id)
         workload_tools = deps.workloads.tools(principal) if deps.workloads is not None else None
         filtered = []

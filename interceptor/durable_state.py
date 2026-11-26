@@ -8,7 +8,7 @@ from interceptor.taint import TaintEngine, TaintLevel, _SATURATED
 
 # Durable per-session bound on stored source fingerprints. Past it the session
 # is saturated: every later sink call that carries any data is denied.
-MAX_SCOPE_VALUES = 20000
+MAX_SCOPE_VALUES = 200_000
 
 
 class DurableState:

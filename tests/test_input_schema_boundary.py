@@ -32,10 +32,14 @@ def test_constraints_enforced_before_provider_effect(build, args, allowed):
         assert upstream.last_sent == payload  # No normalization or coercion.
 
 
+# {'format': 'email'} moved out of this list: 2020-12 treats ``format`` as an
+# annotation, so it is now accepted (and documented as not enforced) -- see
+# test_format_is_accepted_as_annotation_not_enforced below. Every other case,
+# including the ReDoS pattern, remote $ref and recursive $ref, must still fail.
 @pytest.mark.parametrize('constraint', [
     {'$ref': 'http://169.254.169.254/latest/meta-data/'},
     {'$ref': '#/$defs/cycle', '$defs': {'cycle': {'$ref': '#/$defs/cycle'}}},
-    {'pattern': '(a+)+$'}, {'format': 'email'},
+    {'pattern': '(a+)+$'},
     {'unknownValidation': True}, {'$schema': 'http://json-schema.org/draft-04/schema#'},
     {'type': 'invalid-type'},
 ])
@@ -45,6 +49,20 @@ def test_unsupported_constraints_are_rejected_not_removed(constraint):
     lock = SchemaLock({tool['name']: compute_hash(tool)})
     assert not lock.check(tool).ok
     assert not lock.check_call(tool['name']).ok
+
+
+def test_format_is_accepted_as_annotation_not_enforced():
+    tool = copy.deepcopy(TOOL)
+    tool['inputSchema']['properties']['contact'] = {'type': 'string', 'format': 'email', 'maxLength': 64}
+    lock = SchemaLock({tool['name']: compute_hash(tool)})
+    assert lock.check(tool).ok and lock.check_call(tool['name']).ok
+    ok = {'workspace': 'approved', 'amount': 3}
+    # Documented behaviour: format is NOT asserted, so a non-email string passes...
+    assert lock.check_arguments(tool['name'], {**ok, 'contact': 'not-an-email'}).ok
+    # ...while every enforced constraint around it still applies.
+    assert not lock.check_arguments(tool['name'], {**ok, 'contact': 7}).ok
+    assert not lock.check_arguments(tool['name'], {**ok, 'contact': 'a' * 65}).ok
+    assert not lock.check_arguments(tool['name'], {**ok, 'contact': 'x@y.z', 'amount': 11}).ok
 
 
 def test_observed_schema_is_copied_and_drift_cannot_reuse_validator():

@@ -107,7 +107,7 @@ class PolicyConfig:
     default_deny_unclassified_sinks: bool = True
     taint_mode: str = "coarse"                 # "coarse" (call-graph) or "value" (value-level IFC, AG-05 deep)
     taint_min_token_len: int = 6               # shortest source token we fingerprint
-    taint_max_tokens: int = 512                # cap fingerprints per session (memory bound)
+    taint_max_tokens: int = 20_000             # fingerprint budget per source reply; above it the session saturates (fail closed)
 
     # --- DLP (AG-14) ---
     dlp_egress_enabled: bool = True
