@@ -36,7 +36,10 @@ def test_pin_requires_observation_and_drift_stays_quarantined(build):
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL]}}
         assert post(client, priv, listing).json()["error"]["code"] == -32002
 
-@pytest.mark.parametrize("method", ["resources/read", "resources/list", "prompts/get", "prompts/list", "completion/complete"])
+# resources/list|templates/list|read and prompts/list|get are mediated by approval
+# pins (tests/test_resources_prompts.py); everything else stays outside.
+@pytest.mark.parametrize("method", ["resources/subscribe", "resources/unsubscribe", "completion/complete",
+                                    "sampling/createMessage", "elicitation/create", "roots/list"])
 @pytest.mark.parametrize("mode", ["enforce", "shadow", "off"])
 def test_unsupported_surface_never_forwarded(build, method, mode):
     app, deps, upstream, priv = build(cfg_overrides={"enforcement_mode": mode, "method_allowlist_enforce": False})

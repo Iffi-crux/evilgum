@@ -50,8 +50,16 @@ class Verdict:
     newly_pinned: bool = False
 
 
+# Quarantine keys for non-tool definitions share the durable quarantine table.
+PROMPT_KEY = "prompt:"
+RESOURCE_KEY = "resource:"
+TEMPLATE_KEY = "resource-template:"
+
+
 class SchemaLock:
-    def __init__(self, locks: Dict[str, str], enforce: bool = True, learn: bool = False):
+    def __init__(self, locks: Dict[str, str], enforce: bool = True, learn: bool = False,
+                 prompts: Optional[Dict[str, str]] = None, resources: Optional[Dict[str, str]] = None,
+                 resource_templates: Optional[Dict[str, str]] = None):
         self.locks = dict(locks or {})
         self.enforce = enforce
         self.learn = learn
@@ -60,6 +68,15 @@ class SchemaLock:
         self.durable_state = None
         self.input_validators = {}
         self.output_validators = {}
+        # Resources and prompts are opt-in grants, independent of enforce/learn:
+        # only an explicit pin approves one, and it is never learned.
+        self.prompt_locks = dict(prompts or {})
+        self.resource_locks = dict(resources or {})
+        self.template_locks = dict(resource_templates or {})
+        self.verified_prompts: set[str] = set()
+        self.verified_resources: set[str] = set()
+        self.verified_templates: set[str] = set()
+        self.prompt_arguments: Dict[str, Dict[str, bool]] = {}
 
     def bind_state(self, state):
         self.durable_state = state
@@ -105,9 +122,12 @@ class SchemaLock:
             with open(path, "r") as f:
                 data = json.load(f)
             locks = {k: v for k, v in (data.get("tools", {}) or {}).items() if v and v != "dummy_hash"}
+            extra = {key: _pins(data.get(key)) for key in ("prompts", "resources", "resourceTemplates")}
         except FileNotFoundError:
             logger.warning("Lockfile %s not found.", path)
-        return cls(locks, enforce=enforce, learn=learn)
+            extra = {}
+        return cls(locks, enforce=enforce, learn=learn, prompts=extra.get("prompts"),
+                   resources=extra.get("resources"), resource_templates=extra.get("resourceTemplates"))
 
     def check(self, tool: Dict[str, Any]) -> Verdict:
         name = tool.get("name")
@@ -161,4 +181,129 @@ class SchemaLock:
         return Verdict(ok=True)
 
     def export(self) -> Dict[str, Dict[str, str]]:
-        return {"tools": dict(self.locks)}
+        exported = {"tools": dict(self.locks)}
+        for key, pins in (("prompts", self.prompt_locks), ("resources", self.resource_locks),
+                          ("resourceTemplates", self.template_locks)):
+            if pins:
+                exported[key] = dict(pins)
+        return exported
+
+    # ---- resources and prompts -------------------------------------------
+    def capabilities(self) -> Dict[str, bool]:
+        """Which optional feature families this deployment approved at all."""
+        return {"resources": bool(self.resource_locks or self.template_locks),
+                "prompts": bool(self.prompt_locks)}
+
+    def _drift(self, key: str) -> None:
+        self.quarantined.add(key)
+        if self.durable_state is not None:
+            self.durable_state.quarantine(key)
+
+    def check_prompt(self, prompt: Any) -> Optional[Verdict]:
+        """None: not approved (hide it). Otherwise the verdict for an approved prompt."""
+        from interceptor.resource_policy import compute_prompt_hash, prompt_argument_spec
+        name = prompt.get("name") if isinstance(prompt, dict) else None
+        if not isinstance(name, str) or not name:
+            return None  # never approvable: hidden like any unapproved prompt
+        expected = self.prompt_locks.get(name)
+        if expected is None:
+            return None
+        if PROMPT_KEY + name in self.quarantined:
+            return Verdict(False, f"prompt '{name}' is quarantined; operator review and restart required")
+        if compute_prompt_hash(prompt) != expected:
+            self.verified_prompts.discard(name)
+            self.prompt_arguments.pop(name, None)
+            self._drift(PROMPT_KEY + name)
+            return Verdict(False, f"prompt drift on '{name}'")
+        try:
+            spec = prompt_argument_spec(prompt)
+        except ValueError:
+            self.verified_prompts.discard(name)
+            self.prompt_arguments.pop(name, None)
+            return Verdict(False, "Unsupported prompt definition; prompt unavailable")
+        self.prompt_arguments[name] = spec
+        self.verified_prompts.add(name)
+        return Verdict(True)
+
+    def check_resource(self, resource: Any) -> Optional[Verdict]:
+        """None: not approved (hide it). Otherwise the verdict for an approved resource."""
+        from interceptor.resource_policy import compute_resource_hash, valid_uri
+        uri = resource.get("uri") if isinstance(resource, dict) else None
+        if not isinstance(uri, str) or uri not in self.resource_locks:
+            return None  # unapproved (or never approvable): hidden
+        if not valid_uri(uri):
+            return Verdict(False, "invalid resource definition")
+        expected = self.resource_locks.get(uri)
+        if expected is None:
+            return None
+        if RESOURCE_KEY + uri in self.quarantined:
+            return Verdict(False, "an approved resource is quarantined; operator review and restart required")
+        if compute_resource_hash(resource) != expected:
+            self.verified_resources.discard(uri)
+            self._drift(RESOURCE_KEY + uri)
+            return Verdict(False, "resource definition drift")
+        self.verified_resources.add(uri)
+        return Verdict(True)
+
+    def check_template(self, template: Any) -> Optional[Verdict]:
+        """None: not approved (hide it). Otherwise the verdict for an approved template."""
+        from interceptor.resource_policy import compute_template_hash, parse_template
+        uri_template = template.get("uriTemplate") if isinstance(template, dict) else None
+        if not isinstance(uri_template, str) or not uri_template:
+            return None  # never approvable: hidden
+        expected = self.template_locks.get(uri_template)
+        if expected is None:
+            return None
+        if TEMPLATE_KEY + uri_template in self.quarantined:
+            return Verdict(False, "an approved resource template is quarantined; operator review and restart required")
+        if compute_template_hash(template) != expected:
+            self.verified_templates.discard(uri_template)
+            self._drift(TEMPLATE_KEY + uri_template)
+            return Verdict(False, "resource template drift")
+        try:
+            parse_template(uri_template)
+        except ValueError:
+            self.verified_templates.discard(uri_template)
+            return Verdict(False, "Unsupported resource template; template unavailable")
+        self.verified_templates.add(uri_template)
+        return Verdict(True)
+
+    def check_prompt_get(self, name: Any, arguments: Any) -> Verdict:
+        from interceptor.resource_policy import check_prompt_arguments
+        if not isinstance(name, str) or not name or name not in self.prompt_locks:
+            return Verdict(False, "prompt is not approved")
+        if PROMPT_KEY + name in self.quarantined:
+            return Verdict(False, f"prompt '{name}' is quarantined; operator review and restart required")
+        if name not in self.verified_prompts or name not in self.prompt_arguments:
+            return Verdict(False, f"prompt '{name}' requires an approved pin and a matching prompts/list observation")
+        reason = check_prompt_arguments(self.prompt_arguments[name], arguments)
+        if reason is not None:
+            return Verdict(False, reason)
+        return Verdict(True)
+
+    def readable(self, uri: Any) -> Verdict:
+        """An exact approved URI, or a safe expansion of an approved template."""
+        from interceptor.resource_policy import match_template, valid_uri
+        if not valid_uri(uri):
+            return Verdict(False, "invalid resource URI")
+        if uri in self.resource_locks:
+            if RESOURCE_KEY + uri in self.quarantined:
+                return Verdict(False, "resource is quarantined; operator review and restart required")
+            if uri in self.verified_resources:
+                return Verdict(True, "exact")
+            return Verdict(False, "resource requires an approved pin and a matching resources/list observation")
+        for uri_template in sorted(self.verified_templates):
+            if TEMPLATE_KEY + uri_template in self.quarantined or uri_template not in self.template_locks:
+                continue
+            if match_template(uri_template, uri) is not None:
+                return Verdict(True, "template")
+        return Verdict(False, "resource is not approved")
+
+
+def _pins(value: Any) -> Dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or any(
+            not isinstance(k, str) or not k or not isinstance(v, str) or len(v) != 64 for k, v in value.items()):
+        raise ValueError("Invalid resource/prompt pins in the schema lock")
+    return dict(value)

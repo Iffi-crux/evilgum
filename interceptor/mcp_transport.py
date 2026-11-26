@@ -1,4 +1,4 @@
-"""Bounded tools-only MCP compatibility profile.
+"""Bounded MCP compatibility profile: tools, approved resources and prompts.
 
 This module does not forward caller credentials, sessions, or arbitrary headers.
 It accepts legacy 2025-11-25 and stateless 2026-07-28 clients, and can bridge
@@ -19,13 +19,26 @@ LEGACY_VERSION = "2025-11-25"
 MODERN_VERSION = "2026-07-28"
 PROTOCOL_VERSION = LEGACY_VERSION  # compatibility alias for existing callers
 SUPPORTED_VERSIONS = (MODERN_VERSION, LEGACY_VERSION)
-LEGACY_METHODS = {"initialize", "ping", "tools/list", "tools/call"}
-MODERN_METHODS = {"server/discover", "ping", "tools/list", "tools/call"}
+# Read-only resource and prompt requests are mediated like tools. Subscriptions,
+# sampling, elicitation, roots and every other server-initiated request remain
+# outside the profile.
+RESOURCE_PROMPT_METHODS = {"resources/list", "resources/templates/list", "resources/read",
+                           "prompts/list", "prompts/get"}
+LEGACY_METHODS = {"initialize", "ping", "tools/list", "tools/call"} | RESOURCE_PROMPT_METHODS
+MODERN_METHODS = {"server/discover", "ping", "tools/list", "tools/call"} | RESOURCE_PROMPT_METHODS
+# Listing method -> (result key, identity field of each item, noun for errors).
+LIST_METHODS = {
+    "tools/list": ("tools", "name", "tool"),
+    "resources/list": ("resources", "uri", "resource"),
+    "resources/templates/list": ("resourceTemplates", "uriTemplate", "resource template"),
+    "prompts/list": ("prompts", "name", "prompt"),
+}
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 # A paginated upstream tools/list is followed by the gateway itself, so clients
 # always receive one complete listing and never an upstream cursor.
 MAX_LIST_PAGES = 10
 MAX_LIST_TOOLS = 100
+MAX_LIST_ITEMS = MAX_LIST_TOOLS  # the same bound for every merged listing
 MAX_CURSOR_CHARS = 1024
 CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 
@@ -114,18 +127,47 @@ def validate_message(request: Request, message) -> str:
             raise HTTPException(400, "Tool arguments must be an object")
         if "task" in params:
             raise HTTPException(400, "Task-augmented calls are unsupported")
+    if method == "resources/read":
+        if not isinstance(params.get("uri"), str) or not params["uri"]:
+            raise HTTPException(400, "Resource URI is required")
+        if set(params) - {"uri", "_meta"}:
+            raise HTTPException(400, "Unsupported resources/read parameters")
+    if method == "prompts/get":
+        if not isinstance(params.get("name"), str) or not params["name"]:
+            raise HTTPException(400, "Prompt name is required")
+        if not isinstance(params.get("arguments", {}), dict):
+            raise HTTPException(400, "Prompt arguments must be an object")
+        if set(params) - {"name", "arguments", "_meta"}:
+            raise HTTPException(400, "Unsupported prompts/get parameters")
     return version
 
 
-def discovery_response(message):
+def gateway_capabilities(approved=None, upstream=None):
+    """Capabilities EvilGum presents: tools always; resources/prompts only when
+    this deployment approved at least one (and, when the upstream's own
+    initialize result is known, the upstream also offers them). Subscriptions
+    and change notifications are never offered."""
+    approved = approved or {}
+    capabilities = {"tools": {"listChanged": False}}
+    def offered(name):
+        return approved.get(name) is True and (upstream is None or (
+            isinstance(upstream, dict) and isinstance(upstream.get(name), dict)))
+    if offered("resources"):
+        capabilities["resources"] = {"subscribe": False, "listChanged": False}
+    if offered("prompts"):
+        capabilities["prompts"] = {"listChanged": False}
+    return capabilities
+
+
+def discovery_response(message, approved=None):
     return {"jsonrpc": "2.0", "id": message["id"], "result": {
         "supportedVersions": list(SUPPORTED_VERSIONS),
-        "capabilities": {"tools": {"listChanged": False}},
+        "capabilities": gateway_capabilities(approved),
         "cacheScope": "private", "ttlMs": 300000, "resultType": "complete",
         "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "evilgum", "version": "0.6"}}}}
 
 
-def legacy_initialize_response(message):
+def legacy_initialize_response(message, approved=None):
     """Terminate the legacy handshake when the configured upstream is stateless.
 
     The 2026 protocol has no initialize exchange. EvilGum therefore presents its
@@ -134,7 +176,7 @@ def legacy_initialize_response(message):
     """
     return {"jsonrpc": "2.0", "id": message["id"], "result": {
         "protocolVersion": LEGACY_VERSION,
-        "capabilities": {"tools": {"listChanged": False}},
+        "capabilities": gateway_capabilities(approved),
         "serverInfo": {"name": "evilgum", "version": "0.6"}}}
 
 
@@ -158,7 +200,7 @@ def _bridge_response(payload, method, client_version, upstream_version):
     if client_version == MODERN_VERSION:
         result["resultType"] = "complete"
         result.setdefault("_meta", {"io.modelcontextprotocol/serverInfo": {"name": "evilgum", "version": "0.6"}})
-        if method == "tools/list":
+        if method in LIST_METHODS:
             result.update(cacheScope="private", ttlMs=0)
     else:
         for key in ("resultType", "cacheScope", "ttlMs", "_meta"):
@@ -178,15 +220,19 @@ def _validate_upstream_result(payload, method, version):
     result = payload["result"]
     if not isinstance(result, dict):
         raise ValueError("Invalid upstream result")
-    if method == "tools/list" and result.get("nextCursor") is not None and not valid_cursor(result["nextCursor"]):
-        raise ValueError("Invalid upstream tools/list cursor")
+    if method in LIST_METHODS and result.get("nextCursor") is not None and not valid_cursor(result["nextCursor"]):
+        raise ValueError(f"Invalid upstream {method} cursor")
+    if method == "resources/read" and not isinstance(result.get("contents"), list):
+        raise ValueError("Invalid resources/read result")
+    if method == "prompts/get" and not isinstance(result.get("messages"), list):
+        raise ValueError("Invalid prompts/get result")
     if version == MODERN_VERSION:
         if result.get("resultType") != "complete":
             raise ValueError("Unsupported modern MCP result type")
-        if method == "tools/list" and (not isinstance(result.get("tools"), list)
+        if method in LIST_METHODS and (not isinstance(result.get(LIST_METHODS[method][0]), list)
                 or result.get("cacheScope") not in {"private", "public"}
                 or type(result.get("ttlMs")) is not int or result["ttlMs"] < 0):
-            raise ValueError("Invalid modern tools/list result")
+            raise ValueError(f"Invalid modern {method} result")
         if method == "tools/call" and not isinstance(result.get("content"), list):
             raise ValueError("Invalid modern tools/call result")
 
@@ -228,22 +274,25 @@ async def forward_json(client, cfg, message, **options):
 
     A total deadline also bounds servers that trickle bytes indefinitely. Limits
     apply to decoded bytes, including compressed responses. A tools/list is
-    followed across upstream pages within one deadline and one size budget.
+    followed across upstream pages within one deadline and one size budget; so
+    are resources/list, resources/templates/list and prompts/list.
     """
-    if isinstance(message, dict) and message.get("method") == "tools/list" and "id" in message:
-        return await asyncio.wait_for(_forward_tools_list(client, cfg, message, **options),
+    if isinstance(message, dict) and message.get("method") in LIST_METHODS and "id" in message:
+        return await asyncio.wait_for(_forward_list(client, cfg, message, **options),
                                       timeout=cfg.mcp_upstream_timeout_seconds)
     return await _forward_once(client, cfg, message, **options)
 
 
-async def _forward_tools_list(client, cfg, message, **options):
+async def _forward_list(client, cfg, message, **options):
     """Merge a paginated upstream listing; a single page is returned unchanged.
 
-    Bounds: at most MAX_LIST_PAGES pages and MAX_LIST_TOOLS tools, all pages
-    together within mcp_max_response_bytes, no repeated cursor and no tool name
-    listed twice. Any violation fails closed: a partial listing is never
-    returned, and no upstream cursor ever reaches the client.
+    Bounds: at most MAX_LIST_PAGES pages and MAX_LIST_ITEMS items, all pages
+    together within mcp_max_response_bytes, no repeated cursor and no item
+    (tool/prompt name, resource URI, template) listed twice. Any violation
+    fails closed: a partial listing is never returned, and no upstream cursor
+    ever reaches the client.
     """
+    key, identity, noun = LIST_METHODS[message["method"]]
     if message.get("params", {}).get("cursor") is not None:
         raise ValueError("Client pagination cursors are unsupported")
     sizes = []
@@ -256,46 +305,46 @@ async def _forward_tools_list(client, cfg, message, **options):
         return first
     # Only the first exchange may observe a session or provider receipt.
     later = {**options, "receipt_out": None, "allow_session_creation": False, "session_out": None}
-    names, seen, tools, pages = set(), set(), [], 1
+    names, seen, items, pages = set(), set(), [], 1
 
     def merge(page_result):
-        if not isinstance(page_result.get("tools"), list):
-            raise ValueError("Invalid paginated tool listing")
-        for tool in page_result["tools"]:
-            name = tool.get("name") if isinstance(tool, dict) else None
+        if not isinstance(page_result.get(key), list):
+            raise ValueError(f"Invalid paginated {noun} listing")
+        for item in page_result[key]:
+            name = item.get(identity) if isinstance(item, dict) else None
             if not isinstance(name, str):
-                raise ValueError("Invalid paginated tool definition")
+                raise ValueError(f"Invalid paginated {noun} definition")
             if name in names:
-                raise ValueError("Upstream listed a tool on more than one page")
+                raise ValueError(f"Upstream listed a {noun} on more than one page")
             names.add(name)
-            tools.append(tool)
-        if len(tools) > MAX_LIST_TOOLS:
-            raise ValueError("Upstream tool listing exceeds the tool limit")
+            items.append(item)
+        if len(items) > MAX_LIST_ITEMS:
+            raise ValueError(f"Upstream {noun} listing exceeds the {noun} limit")
 
     merge(result)
     while cursor is not None:
         if cursor in seen:
-            raise ValueError("Upstream repeated a tools/list cursor")
+            raise ValueError(f"Upstream repeated a {message['method']} cursor")
         seen.add(cursor)
         pages += 1
         if pages > MAX_LIST_PAGES:
-            raise ValueError("Upstream tool listing exceeds the page limit")
+            raise ValueError(f"Upstream {noun} listing exceeds the page limit")
         page_message = copy.deepcopy(message)
         page_message["params"] = {**message.get("params", {}), "cursor": cursor}
         page = await _forward_once(client, cfg, page_message, size_out=sizes, **later)
         if sum(sizes) > cfg.mcp_max_response_bytes:
-            raise ValueError("Upstream tool listing exceeds limit")
+            raise ValueError(f"Upstream {noun} listing exceeds limit")
         if not isinstance(page, dict) or "result" not in page:
-            raise ValueError("Upstream tool listing could not be completed")
+            raise ValueError(f"Upstream {noun} listing could not be completed")
         cursor = page["result"].get("nextCursor")
         merge(page["result"])
-    result["tools"] = tools
+    result[key] = items
     return first
 
 
 async def _forward_once(client, cfg, message, *, protocol_version=LEGACY_VERSION,
                         gateway_attestation=None, receipt_out=None, upstream_session=None,
-                        allow_session_creation=False, session_out=None, size_out=None):
+                        allow_session_creation=False, session_out=None, size_out=None, approved=None):
     upstream_version = cfg.mcp_upstream_protocol_version
     outgoing = _bridge_request(message, protocol_version, upstream_version)
     headers = {"Accept": "application/json, text/event-stream",
@@ -365,8 +414,10 @@ async def _forward_once(client, cfg, message, *, protocol_version=LEGACY_VERSION
                 result = payload["result"]
                 if not isinstance(result, dict) or result.get("protocolVersion") != LEGACY_VERSION:
                     raise ValueError("Upstream negotiated an unsupported protocol")
-                # Do not advertise capabilities for methods this gateway rejects.
-                result["capabilities"] = {"tools": {"listChanged": False}}
+                # Do not advertise capabilities for methods this gateway rejects:
+                # resources/prompts only when approved here and offered upstream.
+                result["capabilities"] = gateway_capabilities(
+                    approved, result["capabilities"] if isinstance(result.get("capabilities"), dict) else {})
             if receipt_out is not None and "x-evilgum-receipt" in response.headers:
                 receipt = response.headers["x-evilgum-receipt"]
                 if len(receipt) > 16384:
