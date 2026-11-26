@@ -682,6 +682,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         if tool_calls and not OFF:
             try:
                 lock_cm = deps.taint.get_lock(session_id)
+                exception_uses = []
                 async with lock_cm:
                     denied_el = None
                     for el in tool_calls:
@@ -689,7 +690,13 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         name = params.get("name", "")
                         lock = getattr(deps, "schema_lock", None)
                         declared = lock.declared_parameters(name) if lock is not None else frozenset()
-                        permitted = await deps.taint.evaluate_tool_call(session_id, name, params.get("arguments"), declared)
+                        extra = {}
+                        if lock is not None and any(rule.sink_tool == name for rule in getattr(cfg, "flow_exceptions", ())):
+                            # Exceptions are judged against the pinned, observed schema only.
+                            uses = []
+                            extra = {"parameter_schemas": lock.parameter_schemas(name), "exception_uses": uses}
+                            exception_uses.append((name, uses))
+                        permitted = await deps.taint.evaluate_tool_call(session_id, name, params.get("arguments"), declared, **extra)
                         if not permitted:
                             denied_el = el
                             break
@@ -705,6 +712,26 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     "ANTI_GRAVITY_INTERCEPT: Cross-boundary exfiltration attempt blocked."))
                 if d is not None:
                     return JSONResponse(d)
+            # A flow exception permitted a call the value check would otherwise
+            # have blocked: record the rule, tools and argument, never values.
+            # Without a durable record the call is not forwarded.
+            for sink_name, uses in exception_uses:
+                if not uses:
+                    continue
+                entry = {"outcome": "allow_flow_exception", "tenant": principal.tenant_id,
+                         "agent": principal.agent_id, "session": principal.session_id, "tool": sink_name,
+                         "rules": [rule.as_dict() for rule in uses]}
+                logger.info("IFC(value) flow exception applied: sink '%s' argument(s) %s", sink_name,
+                            ",".join(sorted({rule.sink_argument for rule in uses})))
+                if deps.audit is None:
+                    if cfg.audit_required:
+                        return JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; request not forwarded."), status_code=503)
+                    continue
+                try:
+                    deps.audit.append(entry)
+                except Exception:
+                    logger.error("audit append failed")
+                    return JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; request not forwarded."), status_code=503)
 
         # Forward upstream over verified mTLS (AG-03). Payload is unchanged (AG-08).
         if cfg.audit_required:
@@ -871,7 +898,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     r = by_id.get(el.get("id"))
                     if r and isinstance(r, dict) and "result" in r:
                         await deps.taint.capture_source_output(session_id, r["result"],
-                                                               _params(el).get("arguments"))
+                                                               _params(el).get("arguments"), source_tool=name)
 
         out = []
         for response in resp_list:

@@ -32,11 +32,12 @@ import base64
 from urllib.parse import quote
 import logging
 from enum import Enum
-from typing import Any, Iterable, Set
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 import redis.asyncio as redis
 
 from interceptor.config import PolicyConfig
+from interceptor.flow_exceptions import exceptable_property, value_exceptable
 
 logger = logging.getLogger("gateway.taint")
 
@@ -71,7 +72,10 @@ class TaintEngine:
         await self.redis.set(f"taint:{session_id}", TaintLevel.TAINTED.value, ex=self.ttl)
 
     async def untaint(self, session_id: str) -> None:
-        await self.redis.delete(f"taint:{session_id}", f"tvals:{session_id}")
+        key = f"tvals:{session_id}"
+        sources = await self.redis.smembers(f"{key}:srcs")
+        await self.redis.delete(f"taint:{session_id}", key, f"{key}:prov", f"{key}:srcs", f"{key}:unknown",
+                                *(f"{key}:src:{_text(src)}" for src in sources))
 
     # ---- value-level fingerprints (R9) ----
     def _fingerprints(self, value: Any, skip_top=frozenset()) -> Set[str]:
@@ -147,29 +151,141 @@ class TaintEngine:
         schema) are its interface, not data. Undeclared or nested keys still count."""
         return self._fingerprints(arguments, skip_top=frozenset(declared_parameters or ()))
 
-    async def capture_source_output(self, session_id: str, result: Any, request_arguments: Any = None) -> int:
+    async def capture_source_output(self, session_id: str, result: Any, request_arguments: Any = None,
+                                    source_tool: "str | None" = None) -> int:
         """Fingerprint values a source tool returned so a later sink can be checked
-        against them. Bounded by taint_max_tokens. Returns count captured."""
+        against them, recording which tool produced them (provenance for flow
+        exceptions; None = unknown). Bounded by taint_max_tokens. Returns count captured."""
         fps = self._source_fingerprints(result, request_arguments)
         if not fps:
             return 0
         key = f"tvals:{session_id}"
+        # Provenance is trusted only for a session whose values were all recorded
+        # with it. A session already holding values without the marker was
+        # written before provenance existed, so all its values stay unknown.
+        if not await self.redis.exists(f"{key}:prov") and not await self.redis.exists(key):
+            await self.redis.set(f"{key}:prov", "1", ex=self.ttl)
         await self.redis.sadd(key, *fps)
-        await self.redis.expire(key, self.ttl)
+        if source_tool:
+            await self.redis.sadd(f"{key}:srcs", source_tool)
+            await self.redis.sadd(f"{key}:src:{source_tool}", *fps)
+            touched = (f"{key}:srcs", f"{key}:src:{source_tool}")
+        else:
+            await self.redis.sadd(f"{key}:unknown", *fps)
+            touched = (f"{key}:unknown",)
+        for name in (key, f"{key}:prov") + touched:
+            await self.redis.expire(name, self.ttl)
         return len(fps)
 
-    async def _args_carry_tainted(self, session_id: str, arguments: Any, declared_parameters=frozenset()) -> bool:
+    async def _stored_values(self, session_id: str) -> Set[str]:
+        return {_text(v) for v in await self.redis.smembers(f"tvals:{session_id}")}
+
+    async def _value_sources(self, session_id: str, fps: Iterable[str]) -> Dict[str, Set[Optional[str]]]:
+        """Recorded source tools per fingerprint; None marks unknown provenance."""
+        key = f"tvals:{session_id}"
+        fps = list(fps)
+        if not await self.redis.exists(f"{key}:prov"):
+            return {fp: {None} for fp in fps}
+        sources = sorted(_text(s) for s in await self.redis.smembers(f"{key}:srcs"))
+        out: Dict[str, Set[Optional[str]]] = {}
+        for fp in fps:
+            found: Set[Optional[str]] = set()
+            for src in sources:
+                if await self.redis.sismember(f"{key}:src:{src}", fp):
+                    found.add(src)
+            if not found or await self.redis.sismember(f"{key}:unknown", fp):
+                found.add(None)
+            out[fp] = found
+        return out
+
+    def _excepted_arguments(self, tool_name, arguments, parameter_schemas):
+        """{argument: (allowed source tools, rules)} for the sink's top-level
+        arguments covered by an approved rule that applies to this call: the
+        pinned schema still bounds the argument and the value itself is a
+        bounded string (and matches a template's value pattern)."""
+        rules = [r for r in getattr(self.cfg, "flow_exceptions", ()) if r.sink_tool == tool_name]
+        if not rules or not isinstance(arguments, dict) or not isinstance(parameter_schemas, dict):
+            return {}
+        out: Dict[str, Tuple[Set[str], list]] = {}
+        for rule in rules:
+            if rule.sink_argument not in arguments:
+                continue
+            if not exceptable_property(rule, parameter_schemas.get(rule.sink_argument))[0]:
+                continue
+            if not value_exceptable(rule, arguments[rule.sink_argument]):
+                continue
+            allowed, used = out.setdefault(rule.sink_argument, (set(), []))
+            allowed.add(rule.source_tool)
+            used.append(rule)
+        return out
+
+    async def _args_carry_tainted(self, session_id: str, arguments: Any, declared_parameters=frozenset(), *,
+                                  tool_name: "str | None" = None, parameter_schemas=None,
+                                  exception_uses: "list | None" = None) -> bool:
+        """True when the sink's arguments carry a value a source returned.
+
+        With approved flow exceptions for this sink (flow_exceptions.py):
+          1. Saturation blocks first, unconditionally (exceptions never apply).
+          2. All arguments except the excepted ones are fingerprinted together
+             (as before) and must match nothing, from any source.
+          3. Each excepted argument is fingerprinted on its own; every match
+             must have recorded sources that are all allowed for that argument.
+             Unknown provenance is never allowed.
+          4. The existing whole-arguments check still runs; only the excused
+             fingerprints from step 3 are removed from its matches. A joined
+             window spanning an excepted argument and a neighbour belongs to
+             neither argument's own set, so a match on it still blocks.
+        """
         arg_fps = self._argument_fingerprints(arguments, declared_parameters)
         if not arg_fps:
             return False
-        # SMISMEMBER-style check; fall back to intersection for portability.
-        stored = await self.redis.smembers(f"tvals:{session_id}")
-        return _SATURATED in stored or (bool(stored) and _SATURATED in arg_fps) or bool(arg_fps & set(stored))
+        stored = await self._stored_values(session_id)
+        if _SATURATED in stored or (bool(stored) and _SATURATED in arg_fps):
+            return True
+        matches = arg_fps & stored
+        if not matches:
+            return False
+        excepted = self._excepted_arguments(tool_name, arguments, parameter_schemas)
+        if not excepted:
+            return True
+        others = {k: v for k, v in arguments.items() if k not in excepted}
+        other_fps = self._argument_fingerprints(others, declared_parameters)
+        if _SATURATED in other_fps or other_fps & stored:
+            return True
+        excused: Set[str] = set()
+        used = set()
+        for argument, (allowed, rules) in sorted(excepted.items()):
+            own = self._fingerprints(arguments[argument])
+            if _SATURATED in own:
+                return True
+            own &= stored
+            if not own:
+                continue
+            sources = await self._value_sources(session_id, own)
+            seen: Set[str] = set()
+            for fp in own:
+                found = sources.get(fp) or {None}
+                if None in found or not found <= allowed:
+                    return True
+                seen |= found
+            excused |= own
+            used.update(r for r in rules if r.source_tool in seen)
+        if matches - excused:
+            return True
+        if exception_uses is not None:
+            exception_uses.extend(sorted(used))
+        return False
 
     # ---- decision ----
     async def evaluate_tool_call(self, session_id: str, tool_name: str, arguments: Any = None,
-                                 declared_parameters=frozenset()) -> bool:
-        """Return True if permitted. MUST run inside get_lock(session_id)."""
+                                 declared_parameters=frozenset(), *, parameter_schemas=None,
+                                 exception_uses: "list | None" = None) -> bool:
+        """Return True if permitted. MUST run inside get_lock(session_id).
+
+        parameter_schemas maps the sink's top-level parameter names to their
+        pinned, observed schemas; without it no flow exception applies. When a
+        flow exception permits a call the value check would otherwise block,
+        the rules used are appended to exception_uses (never any values)."""
         level = await self.get_level(session_id)
         is_sink = self.cfg.is_sink(tool_name)
         is_source = self.cfg.is_source(tool_name)
@@ -177,7 +293,9 @@ class TaintEngine:
         if is_sink:
             if self.cfg.taint_mode == "value":
                 # Precise: block only when the sink actually carries tainted data.
-                if await self._args_carry_tainted(session_id, arguments, declared_parameters):
+                if await self._args_carry_tainted(session_id, arguments, declared_parameters, tool_name=tool_name,
+                                                  parameter_schemas=parameter_schemas,
+                                                  exception_uses=exception_uses):
                     logger.warning("IFC(value) block: tainted data -> sink '%s' (%s)", tool_name, session_id)
                     return False
             else:
@@ -195,6 +313,10 @@ class TaintEngine:
             await self.redis.aclose()
         except Exception:
             pass
+
+
+def _text(value) -> str:
+    return value.decode() if isinstance(value, bytes) else value
 
 
 def _dumps(v: Any) -> str:

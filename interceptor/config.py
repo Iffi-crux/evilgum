@@ -108,6 +108,8 @@ class PolicyConfig:
     taint_mode: str = "coarse"                 # "coarse" (call-graph) or "value" (value-level IFC, AG-05 deep)
     taint_min_token_len: int = 6               # shortest source token we fingerprint
     taint_max_tokens: int = 20_000             # fingerprint budget per source reply; above it the session saturates (fail closed)
+    # Customer-approved value-flow exceptions (see flow_exceptions.py); value mode only.
+    flow_exceptions: tuple = ()
 
     # --- DLP (AG-14) ---
     dlp_egress_enabled: bool = True
@@ -306,4 +308,26 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
     cfg.enforcement_mode = os.environ.get("GATEWAY_ENFORCEMENT_MODE", cfg.enforcement_mode).lower()
     cfg.metrics_enabled = _bool_env("GATEWAY_METRICS_ENABLED", cfg.metrics_enabled)
 
+    taint_section = raw.get("taint", {})
+    if taint_section is None:
+        taint_section = {}
+    if not isinstance(taint_section, dict) or set(taint_section) - {"flow_exceptions"}:
+        raise ValueError("config taint section supports only flow_exceptions")
+    cfg.flow_exceptions = load_flow_exceptions(taint_section.get("flow_exceptions"), cfg)
+
     return cfg
+
+
+def load_flow_exceptions(raw_rules: Any, cfg: PolicyConfig) -> tuple:
+    """Parse approved flow exceptions; any malformed or inapplicable rule stops
+    startup (fail closed) instead of being skipped."""
+    from interceptor.flow_exceptions import parse_rules
+    rules = parse_rules(raw_rules)
+    if rules and cfg.taint_mode != "value":
+        raise ValueError("Flow exceptions require value taint mode")
+    for rule in rules:
+        if not cfg.is_sink(rule.sink_tool) or not cfg.classify(rule.sink_tool):
+            raise ValueError("Flow exception sink tool %r is not a classified sink" % rule.sink_tool)
+        if not cfg.is_source(rule.source_tool):
+            raise ValueError("Flow exception source tool %r is not a classified source" % rule.source_tool)
+    return rules

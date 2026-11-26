@@ -87,6 +87,13 @@ class SchemaLock:
         properties = getattr(validator, "schema", {}).get("properties") if validator is not None else None
         return frozenset(properties) if isinstance(properties, dict) else frozenset()
 
+    def parameter_schemas(self, name: str) -> Dict[str, Any]:
+        """Top-level property schemas of the reviewed, observed input schema
+        (empty if unknown). Flow exceptions are checked against these."""
+        validator = self.input_validators.get(name)
+        properties = getattr(validator, "schema", {}).get("properties") if validator is not None else None
+        return dict(properties) if isinstance(properties, dict) else {}
+
     def check_output(self, name: str, result: Any) -> Verdict:
         from interceptor.input_schema import accepts
         validator = self.output_validators.get(name)

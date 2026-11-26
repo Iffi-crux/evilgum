@@ -18,21 +18,56 @@ class DurableState:
         with self.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS tainted (scope TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS quarantine (tool TEXT PRIMARY KEY)")
-            db.execute("CREATE TABLE IF NOT EXISTS taint_values (scope TEXT NOT NULL, fp TEXT NOT NULL, PRIMARY KEY (scope, fp))")
+        self._migrate_taint_values()
 
-    def add_values(self, scope, fingerprints, limit=MAX_SCOPE_VALUES):
-        """Persist fingerprints atomically; saturate instead of dropping any."""
+    def _migrate_taint_values(self):
+        """Ensure taint_values(scope, fp, source). Idempotent. Rows written before
+        provenance existed keep source NULL (unknown), which never satisfies a
+        flow exception. One value may be recorded once per source tool."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            columns = [row[1] for row in db.execute("PRAGMA table_info(taint_values)")]
+            if not columns:
+                db.execute("CREATE TABLE taint_values (scope TEXT NOT NULL, fp TEXT NOT NULL, source TEXT)")
+            elif "source" not in columns:
+                # The old primary key (scope, fp) would drop a second source of
+                # the same value, so the table is rebuilt rather than altered.
+                db.execute("CREATE TABLE taint_values_v2 (scope TEXT NOT NULL, fp TEXT NOT NULL, source TEXT)")
+                db.execute("INSERT INTO taint_values_v2 (scope, fp, source) SELECT scope, fp, NULL FROM taint_values")
+                db.execute("DROP TABLE taint_values")
+                db.execute("ALTER TABLE taint_values_v2 RENAME TO taint_values")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS taint_values_unique "
+                       "ON taint_values (scope, fp, ifnull(source, ''))")
+
+    def add_values(self, scope, fingerprints, limit=MAX_SCOPE_VALUES, source=None):
+        """Persist fingerprints with their source tool atomically; saturate instead
+        of dropping any. source=None records unknown provenance."""
         fingerprints = set(fingerprints)
+        source = source or None
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             count = db.execute("SELECT COUNT(*) FROM taint_values WHERE scope=?", (scope,)).fetchone()[0]
             if count + len(fingerprints) > limit:
                 fingerprints = {_SATURATED}
-            db.executemany("INSERT OR IGNORE INTO taint_values VALUES (?, ?)", [(scope, fp) for fp in fingerprints])
+            db.executemany("INSERT OR IGNORE INTO taint_values (scope, fp, source) VALUES (?, ?, ?)",
+                           [(scope, fp, source) for fp in fingerprints])
 
     def values(self, scope):
         with self.connect() as db:
-            return {row[0] for row in db.execute("SELECT fp FROM taint_values WHERE scope=?", (scope,))}
+            return {row[0] for row in db.execute("SELECT DISTINCT fp FROM taint_values WHERE scope=?", (scope,))}
+
+    def value_sources(self, scope, fingerprints):
+        """{fp: set of recorded source tools}; None marks unknown provenance."""
+        fingerprints = sorted(set(fingerprints))
+        out = {fp: set() for fp in fingerprints}
+        with self.connect() as db:
+            for start in range(0, len(fingerprints), 500):
+                chunk = fingerprints[start:start + 500]
+                rows = db.execute("SELECT fp, source FROM taint_values WHERE scope=? AND fp IN (%s)"
+                                  % ",".join("?" * len(chunk)), (scope, *chunk))
+                for fp, source in rows:
+                    out[fp].add(source)
+        return {fp: (found or {None}) for fp, found in out.items()}
 
     @contextmanager
     def connect(self):
@@ -88,18 +123,17 @@ class DurableTaintEngine(TaintEngine):
     async def untaint(self, session_id):
         raise RuntimeError("Production taint cannot be cleared through the runtime API")
 
-    async def capture_source_output(self, session_id, result, request_arguments=None):
+    async def capture_source_output(self, session_id, result, request_arguments=None, source_tool=None):
         fps = self._source_fingerprints(result, request_arguments)
         if fps:
-            self.state.add_values(session_id, fps)
+            self.state.add_values(session_id, fps, source=source_tool)
         return len(fps)
 
-    async def _args_carry_tainted(self, session_id, arguments, declared_parameters=frozenset()):
-        arg_fps = self._argument_fingerprints(arguments, declared_parameters)
-        if not arg_fps:
-            return False
-        stored = self.state.values(session_id)
-        return _SATURATED in stored or (bool(stored) and _SATURATED in arg_fps) or bool(arg_fps & stored)
+    async def _stored_values(self, session_id):
+        return self.state.values(session_id)
+
+    async def _value_sources(self, session_id, fps):
+        return self.state.value_sources(session_id, fps)
 
 
 class SingleWorkerLock:
