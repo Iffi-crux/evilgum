@@ -88,14 +88,14 @@ class DurableTaintEngine(TaintEngine):
     async def untaint(self, session_id):
         raise RuntimeError("Production taint cannot be cleared through the runtime API")
 
-    async def capture_source_output(self, session_id, result):
-        fps = self._fingerprints(result)
+    async def capture_source_output(self, session_id, result, request_arguments=None):
+        fps = self._source_fingerprints(result, request_arguments)
         if fps:
             self.state.add_values(session_id, fps)
         return len(fps)
 
-    async def _args_carry_tainted(self, session_id, arguments):
-        arg_fps = self._fingerprints(arguments)
+    async def _args_carry_tainted(self, session_id, arguments, declared_parameters=frozenset()):
+        arg_fps = self._argument_fingerprints(arguments, declared_parameters)
         if not arg_fps:
             return False
         stored = self.state.values(session_id)

@@ -73,7 +73,7 @@ class TaintEngine:
         await self.redis.delete(f"taint:{session_id}", f"tvals:{session_id}")
 
     # ---- value-level fingerprints (R9) ----
-    def _fingerprints(self, value: Any) -> Set[str]:
+    def _fingerprints(self, value: Any, skip_top=frozenset()) -> Set[str]:
         out: Set[str] = set()
         scalars = list(_scalar_texts(value))
         tokens = [tok for scalar in scalars for tok in _TOKEN_RE.findall(scalar)]
@@ -87,7 +87,7 @@ class TaintEngine:
             for tok in tokens:
                 if "=" in tok:
                     yield from (part for part in tok.split("=") if part)
-            yield from _key_texts(value)
+            yield from _key_texts(value, skip_top)
             for start in range(len(tokens)):
                 joined = tokens[start]
                 for end in range(start+1, min(len(tokens), start+16)):
@@ -107,10 +107,26 @@ class TaintEngine:
                         return out
         return out
 
-    async def capture_source_output(self, session_id: str, result: Any) -> int:
+    def _source_fingerprints(self, result: Any, request_arguments: Any = None) -> Set[str]:
+        """Fingerprints of what the source returned, minus values the agent itself
+        sent in that same request: an echoed owner, repository or path is not new
+        information from the source (GitHub echoes them in resource URIs), so it
+        must not make a later write to the same repository look like exfiltration.
+        A saturation marker is never removed."""
+        fps = self._fingerprints(_source_payload(result))
+        if request_arguments is not None and fps:
+            fps -= self._fingerprints(request_arguments) - {_SATURATED}
+        return fps
+
+    def _argument_fingerprints(self, arguments: Any, declared_parameters=frozenset()) -> Set[str]:
+        """A tool's declared top-level parameter names (from its pinned, reviewed
+        schema) are its interface, not data. Undeclared or nested keys still count."""
+        return self._fingerprints(arguments, skip_top=frozenset(declared_parameters or ()))
+
+    async def capture_source_output(self, session_id: str, result: Any, request_arguments: Any = None) -> int:
         """Fingerprint values a source tool returned so a later sink can be checked
         against them. Bounded by taint_max_tokens. Returns count captured."""
-        fps = self._fingerprints(result)
+        fps = self._source_fingerprints(result, request_arguments)
         if not fps:
             return 0
         key = f"tvals:{session_id}"
@@ -118,8 +134,8 @@ class TaintEngine:
         await self.redis.expire(key, self.ttl)
         return len(fps)
 
-    async def _args_carry_tainted(self, session_id: str, arguments: Any) -> bool:
-        arg_fps = self._fingerprints(arguments)
+    async def _args_carry_tainted(self, session_id: str, arguments: Any, declared_parameters=frozenset()) -> bool:
+        arg_fps = self._argument_fingerprints(arguments, declared_parameters)
         if not arg_fps:
             return False
         # SMISMEMBER-style check; fall back to intersection for portability.
@@ -127,7 +143,8 @@ class TaintEngine:
         return _SATURATED in stored or (bool(stored) and _SATURATED in arg_fps) or bool(arg_fps & set(stored))
 
     # ---- decision ----
-    async def evaluate_tool_call(self, session_id: str, tool_name: str, arguments: Any = None) -> bool:
+    async def evaluate_tool_call(self, session_id: str, tool_name: str, arguments: Any = None,
+                                 declared_parameters=frozenset()) -> bool:
         """Return True if permitted. MUST run inside get_lock(session_id)."""
         level = await self.get_level(session_id)
         is_sink = self.cfg.is_sink(tool_name)
@@ -136,7 +153,7 @@ class TaintEngine:
         if is_sink:
             if self.cfg.taint_mode == "value":
                 # Precise: block only when the sink actually carries tainted data.
-                if await self._args_carry_tainted(session_id, arguments):
+                if await self._args_carry_tainted(session_id, arguments, declared_parameters):
                     logger.warning("IFC(value) block: tainted data -> sink '%s' (%s)", tool_name, session_id)
                     return False
             else:
@@ -179,11 +196,48 @@ def _scalar_texts(value: Any):
         yield str(value)
 
 
-def _key_texts(value):
+def _source_payload(result):
+    """The data an MCP tool result carries, without its protocol scaffolding.
+
+    Envelope key names and content-type words ("content", "type", "resource",
+    "mimeType"...) occur in every reply and carry no information from the
+    source; fingerprinting them made any sink parameter or ordinary word such as
+    "content" look like exfiltration. Every value the agent can read is kept:
+    texts, resource URIs and contents, binary data, structured content,
+    annotations and metadata. Anything unrecognized is kept whole.
+    """
+    if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+        return result
+    parts = []
+    for item in result["content"]:
+        if not isinstance(item, dict):
+            parts.append(item)
+            continue
+        kind = item.get("type")
+        if kind == "text":
+            parts.extend([item.get("text"), item.get("annotations")])
+        elif kind == "resource" and isinstance(item.get("resource"), dict):
+            res = item["resource"]
+            parts.extend([res.get("uri"), res.get("text"), res.get("blob"), res.get("_meta"), item.get("annotations")])
+            parts.extend(v for k, v in res.items() if k not in ("uri", "text", "blob", "_meta", "mimeType"))
+        elif kind in ("image", "audio"):
+            parts.extend([item.get("data"), item.get("annotations")])
+        elif kind == "resource_link":
+            parts.extend(item.get(k) for k in ("uri", "name", "title", "description", "annotations"))
+        else:
+            parts.append(item)
+    parts.extend(v for k, v in result.items() if k not in ("content", "isError"))
+    return [part for part in parts if part is not None]
+
+
+def _key_texts(value, skip_top=frozenset(), _top=True):
+    """Key names as candidates; skip_top applies only to the outermost object
+    (a sink tool's declared parameter names)."""
     if isinstance(value, dict):
         for key, child in value.items():
-            yield str(key)
-            yield from _key_texts(child)
+            if not (_top and key in skip_top):
+                yield str(key)
+            yield from _key_texts(child, skip_top, False)
     elif isinstance(value, (list, tuple)):
         for child in value:
-            yield from _key_texts(child)
+            yield from _key_texts(child, skip_top, False)

@@ -680,7 +680,9 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     for el in tool_calls:
                         params = _params(el)
                         name = params.get("name", "")
-                        permitted = await deps.taint.evaluate_tool_call(session_id, name, params.get("arguments"))
+                        lock = getattr(deps, "schema_lock", None)
+                        declared = lock.declared_parameters(name) if lock is not None else frozenset()
+                        permitted = await deps.taint.evaluate_tool_call(session_id, name, params.get("arguments"), declared)
                         if not permitted:
                             denied_el = el
                             break
@@ -861,7 +863,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 if cfg.is_source(name):
                     r = by_id.get(el.get("id"))
                     if r and isinstance(r, dict) and "result" in r:
-                        await deps.taint.capture_source_output(session_id, r["result"])
+                        await deps.taint.capture_source_output(session_id, r["result"],
+                                                               _params(el).get("arguments"))
 
         out = []
         for response in resp_list:

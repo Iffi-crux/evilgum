@@ -81,6 +81,12 @@ class SchemaLock:
             return Verdict(False, "Arguments do not satisfy the reviewed input schema")
         return Verdict(True)
 
+    def declared_parameters(self, name: str) -> frozenset:
+        """Top-level property names of the reviewed input schema (empty if unknown)."""
+        validator = self.input_validators.get(name)
+        properties = getattr(validator, "schema", {}).get("properties") if validator is not None else None
+        return frozenset(properties) if isinstance(properties, dict) else frozenset()
+
     def check_output(self, name: str, result: Any) -> Verdict:
         from interceptor.input_schema import accepts
         validator = self.output_validators.get(name)
