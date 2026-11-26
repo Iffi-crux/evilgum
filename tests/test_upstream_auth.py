@@ -78,3 +78,43 @@ async def test_transport_blocks_redirect_even_if_caller_enables_following(locati
                                 'https://example.com/mcp?q=token','https://example.com/mcp#x'])
 def test_refuses_unsafe_configured_auth_endpoint(url):
     with pytest.raises(ValueError):FixedEndpointBearer(url,'synthetic-token')
+
+
+def _replace_token(path,value,mode=0o640):
+    temporary=path.with_name('.'+path.name+'.new');temporary.write_text(value);temporary.chmod(mode)
+    os.replace(temporary,path)
+
+
+@pytest.mark.asyncio
+async def test_rotated_token_file_is_picked_up_after_atomic_replace(tmp_path,monkeypatch):
+    endpoint='https://mcp.example.com/mcp';path=tmp_path/'upstream-token'
+    path.write_text('synthetic-access-one\n');path.chmod(0o640);seen=[]
+    clock=[1000.0]
+    monkeypatch.setattr('interceptor.upstream_auth.time.monotonic',lambda:clock[0])
+    auth=FixedEndpointBearer(endpoint,load_bearer_file(path),token_file=path)
+    def handler(request):
+        seen.append(request.headers['authorization']);return httpx.Response(200,json={})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),auth=auth,
+                                 follow_redirects=False,trust_env=False) as client:
+        await client.post(endpoint,json={})
+        _replace_token(path,'synthetic-access-two')
+        await client.post(endpoint,json={})          # within the reload interval: cached
+        clock[0]+=2;await client.post(endpoint,json={})
+        # An unsafe replacement is refused and the last good token is kept.
+        _replace_token(path,'synthetic-access-three',mode=0o644)
+        clock[0]+=2;await client.post(endpoint,json={})
+        _replace_token(path,'synthetic-access-four')
+        clock[0]+=2;await client.post(endpoint,json={})
+    assert seen==['Bearer synthetic-access-one','Bearer synthetic-access-one','Bearer synthetic-access-two',
+                  'Bearer synthetic-access-two','Bearer synthetic-access-four']
+
+
+def test_reload_failure_never_logs_token(tmp_path,monkeypatch,caplog):
+    path=tmp_path/'upstream-token';path.write_text('synthetic-access-one');path.chmod(0o640)
+    clock=[0.0];monkeypatch.setattr('interceptor.upstream_auth.time.monotonic',lambda:clock[0])
+    auth=FixedEndpointBearer('https://mcp.example.com/mcp','synthetic-access-one',token_file=path)
+    _replace_token(path,'bad token with spaces')
+    clock[0]+=5
+    assert auth.current_token()=='synthetic-access-one'
+    assert 'bad token' not in caplog.text and 'synthetic-access' not in caplog.text
+    with pytest.raises(ValueError):FixedEndpointBearer('https://mcp.example.com/mcp','t',token_file='relative')

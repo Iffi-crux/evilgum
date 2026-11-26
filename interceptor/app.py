@@ -122,7 +122,7 @@ def build_production_app(*, verifier_factory=JwtVerifier):
     token_file = os.environ.get('UPSTREAM_BEARER_TOKEN_FILE')
     if token_file:
         from interceptor.upstream_auth import FixedEndpointBearer, FixedEndpointTransport, load_bearer_file
-        upstream_auth = FixedEndpointBearer(cfg.upstream_url, load_bearer_file(token_file))
+        upstream_auth = FixedEndpointBearer(cfg.upstream_url, load_bearer_file(token_file), token_file=token_file)
         upstream_transport = FixedEndpointTransport(cfg.upstream_url,
             httpx.AsyncHTTPTransport(verify=verify,limits=upstream_limits,trust_env=False))
     http_client = httpx.AsyncClient(
