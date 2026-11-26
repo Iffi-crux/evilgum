@@ -25,7 +25,7 @@
     "detector/compact_evaluation.py": "ff50cd2ae8cc5e3b5925d905bc7c5be6fee1c299d12ddfc58905896712ee5d8a",
     "detector/evaluation.py": "69a2ea193ac7e00e0381e0b830f8133252685c2439c0c8677b3d8537a6c25806",
     "scripts/freeze_compact_candidate.py": "d72af91f47aab5fba10f1142314f0a32e47dcb9fb2719ce76a8cf74dfaecf481",
-    "tests/fixtures/phase10_compact_model_manifest.json": "e62d8f0d8b9393977049071bca7a39bb079bd0ccd79f57223353b3b17f426bd7",
+    "tests/fixtures/phase10_compact_model_manifest.json": "cd3fd83dfae43f9b73ca2ff041d57d0c88eb5f34a3e4bbbfd31bc21b899f0fb8",
     "docs/PHASE10_COMPACT_CANDIDATE_PLAN.md": "c1f873bbd9bc4f73d1d8a01fa43d74efabd505e055ec51018c388c1f7c7e1211"
   }
 }
