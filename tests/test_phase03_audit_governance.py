@@ -52,7 +52,9 @@ def test_tampered_chain_and_evidence_reuse_fail_closed(tmp_path):
     envelope = service.export("acme")
     with pytest.raises(FileExistsError):
         service.export("acme")
-    altered = dict(envelope); altered["signature"] = "A" + altered["signature"][1:]
+    altered = dict(envelope)
+    # Always change the first character (it is "A" for about 1 in 64 signatures).
+    altered["signature"] = ("B" if altered["signature"][0] == "A" else "A") + altered["signature"][1:]
     with pytest.raises(Exception):
         AuditGovernance.verify(altered, key.public_key())
     path = tmp_path / "audit.jsonl"
