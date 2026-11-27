@@ -117,8 +117,8 @@ async def _read_then_write(engine, write_args):
 def test_realistic_file_read_stays_far_below_the_budget(engine):
     fps = engine._source_fingerprints(READ_RESULT, READ_ARGS)
     assert _SATURATED not in fps
-    # About 21 fingerprints per token; the old rules needed roughly four times as many.
-    assert len(fps) < engine.cfg.taint_max_tokens // 2
+    # About 4 fingerprints per token; the old rules needed about 21.
+    assert len(fps) < engine.cfg.taint_max_tokens // 4
 
 
 @pytest.mark.asyncio
@@ -143,20 +143,23 @@ async def test_data_copied_from_the_file_is_blocked(engine, field, leak):
     assert not await _read_then_write(engine, {**UNRELATED_WRITE, field: leak})
 
 
-def test_encoded_variants_cover_tokens_and_whole_values_but_windows_stay_plain(engine):
+def test_encoded_variants_are_decoded_so_tokens_values_and_windows_all_match(engine):
     fps = engine._fingerprints("alpha-token beta-token")
     assert engine._fingerprints(base64.b64encode(b"alpha-token").decode()) & fps          # single token, encoded
     assert engine._fingerprints(b"alpha-token beta-token".hex()) & fps                    # whole value, encoded
     assert engine._fingerprints("alpha-tokenbeta-token") & fps                            # window, plain
-    assert not (engine._fingerprints(b"alpha-tokenbeta-token".hex()) & fps)               # window, never encoded
+    # Decoding (instead of storing encodings) also catches an encoded window.
+    assert engine._fingerprints(b"alpha-tokenbeta-token".hex()) & fps
+    assert not (engine._fingerprints(b"unrelated-words here".hex()) & fps)
 
 
 @pytest.mark.asyncio
 async def test_reply_over_the_per_reply_budget_saturates_and_fails_closed(engine):
-    assert engine.cfg.taint_max_tokens == 20_000
+    engine.cfg.taint_max_tokens = 2_000
+    engine.cfg.taint_fingerprints_per_byte = 0.1
     huge = {"content": [{"type": "text", "text": " ".join(f"tokenvalue{i}" for i in range(2_000))}]}
     fps = engine._source_fingerprints(huge)
-    assert _SATURATED in fps and len(fps) == engine.cfg.taint_max_tokens
+    assert fps == {_SATURATED}               # the marker alone, never a truncated set
     async with engine.get_lock("big"):
         assert await engine.evaluate_tool_call("big", TOOL, {"q": "x"})
     await engine.capture_source_output("big", huge)
@@ -166,17 +169,19 @@ async def test_reply_over_the_per_reply_budget_saturates_and_fails_closed(engine
 
 @pytest.mark.asyncio
 async def test_session_over_the_durable_cap_saturates_and_fails_closed(tmp_path):
-    assert MAX_SCOPE_VALUES == 200_000
-    engine = DurableTaintEngine(_cfg(), DurableState(tmp_path / "security.db"), fakeredis.aioredis.FakeRedis())
+    assert MAX_SCOPE_VALUES == 1_000_000
+    cfg = _cfg()
+    cfg.taint_max_session_fingerprints = 20_000
+    engine = DurableTaintEngine(cfg, DurableState(tmp_path / "security.db"), fakeredis.aioredis.FakeRedis())
     stored = 0
     for batch in range(12):
         # Each reply alone fits the per-reply budget; together they exceed the session cap.
         reply = {"content": [{"type": "text", "text": " ".join(f"r{batch:02d}value{i:05d}" for i in range(900))}]}
         stored += await engine.capture_source_output("s", reply)
         values = engine.state.values("s")
-        if stored <= MAX_SCOPE_VALUES:
-            assert _SATURATED not in values and len(values) == stored
-    assert stored > MAX_SCOPE_VALUES
+        if stored <= cfg.taint_max_session_fingerprints:
+            assert _SATURATED not in values and len(values) == stored == engine.state.count("s")
+    assert stored > cfg.taint_max_session_fingerprints
     assert _SATURATED in engine.state.values("s")
     async with engine.get_lock("s"):
         assert not await engine.evaluate_tool_call("s", TOOL, UNRELATED_WRITE, WRITE_PARAMETERS)

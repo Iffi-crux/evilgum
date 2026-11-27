@@ -16,12 +16,59 @@ Two modes, selected by cfg.taint_mode:
      tainted session to make unrelated sink calls, cutting the coarse mode's false
      positives. No competitor documents this.
 
-Value mode also fingerprints bounded common transformations (base64, URL-safe
-base64, hex and URL quoting) of single tokens and whole values, and concatenated
-token chunks in plain form. This is deterministic
-tracking, not semantic proof: encryption, lossy transforms, model paraphrase and
-unknown codecs remain outside its coverage. Coarse mode remains available for
-high-risk environments.
+Value mode fingerprints tokens, short runs of joined tokens and the decoded
+text of base64 / URL-safe base64 / hex / percent-encoded units (see
+"Fingerprint selection" below). This is deterministic tracking, not semantic
+proof: encryption, lossy transforms, model paraphrase and unknown codecs remain
+outside its coverage. Coarse mode remains available for high-risk environments.
+
+Fingerprint selection (identical for source replies and sink arguments, so
+matching is symmetric). With L = taint_min_token_len (6) and
+P = taint_max_join_tokens (4), a value's candidates are:
+
+  C1  every token (maximal run of [A-Za-z0-9_-@./+=]), every non-empty part of
+      a token split at "=", every object key (except a sink's declared
+      top-level parameter names) and every whole string scalar, of length >= L;
+  C2  every concatenation of 2..P consecutive tokens, in document order and
+      across scalar boundaries, of length L..512;
+  C3  for every C1 unit, and every whole scalar with whitespace removed, that
+      decodes as base64 (standard or URL-safe, padding optional), hex or
+      percent-encoding to valid UTF-8 text different from the unit: C1 + C2 of
+      the decoded text, its tokens forming their own sequence, recursively to
+      two nested encodings.
+
+Each candidate is hashed (SHA-256, 64 bits). Nothing is sampled: every
+candidate is kept, so the guarantees below are exact (up to 64-bit hash
+collisions). A sink is denied when any of its candidates was captured from a
+source reply of the session. Detected:
+
+  * a source token, "=" part, key or whole value of >= L chars copied verbatim,
+    or encoded with base64 / URL-safe base64 / hex / percent-encoding (up to two
+    nested layers) as a sink token, "=" part, key or whole value;
+  * encoded text containing such a token anywhere (C3 tokenizes decoded text),
+    e.g. base64 of a sentence or of a whole file;
+  * a source token split in the sink into <= P consecutive pieces, and a value
+    printed by the source as <= P consecutive tokens sent joined by the sink
+    (or copied as the same pieces), when the joined text is L..512 chars;
+  * saturation: a reply over its byte-aware budget, or a session over its
+    durable cap, records a marker and every later data-bearing sink is denied.
+
+Not detected: tokens shorter than L standing alone (and runs whose joins are
+all shorter than L); splits into more than P pieces or with unrelated tokens
+interleaved; reordering; partial copies that do not end on token or "="
+boundaries; case changes; other codecs (base32, compression, encryption);
+base64 of data shifted inside a larger encoded blob; re-encoding of binary
+(non-UTF-8) payloads; paraphrase.
+
+Winnowing (keeping only the minimum hash of each window) was evaluated and not
+used: it guarantees detection only of shared runs at least a window long, so a
+single copied secret token, the primary threat, could go unselected. The
+budget is kept small instead by (1) capping joins at P tokens, (2) decoding
+encoded units on both sides instead of storing four encodings of every source
+token, and (3) deduplication. Ordinary text, code and JSON produce about
+0.2-0.5 fingerprints per byte, so the byte-aware per-reply budget
+(max(taint_max_tokens, taint_fingerprints_per_byte * size), at most
+taint_max_fingerprints) tracks replies of several hundred KB precisely.
 """
 from __future__ import annotations
 
@@ -29,10 +76,11 @@ import os
 import re
 import hashlib
 import base64
-from urllib.parse import quote
+import binascii
+from urllib.parse import unquote
 import logging
 from enum import Enum
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, NamedTuple, Optional, Set, Tuple
 
 import redis.asyncio as redis
 
@@ -43,6 +91,22 @@ logger = logging.getLogger("gateway.taint")
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-@./+=]+")
 _SATURATED = "fingerprint-budget-exhausted"
+_MAX_JOIN_CHARS = 512
+_MAX_DECODE_DEPTH = 2
+_B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+_HEX_RE = re.compile(r"(?:[0-9a-fA-F]{2})+")
+
+
+_LOOKUP_CHUNK = 500
+
+
+class TaintLookup(NamedTuple):
+    """Result of a membership query for a sink's fingerprints."""
+    saturated: bool                 # the session holds the saturation marker
+    nonempty: bool                  # the session holds any fingerprint at all
+    found: Set[str]                 # queried fingerprints that are stored
+    sources: "Optional[Dict[str, Set[Optional[str]]]]"   # provenance of found, when known
 
 
 class TaintLevel(str, Enum):
@@ -78,61 +142,78 @@ class TaintEngine:
                                 *(f"{key}:src:{_text(src)}" for src in sources))
 
     # ---- value-level fingerprints (R9) ----
-    def _fingerprints(self, value: Any, skip_top=frozenset()) -> Set[str]:
-        """Fingerprints of a value. Source replies and sink arguments use the
-        same rules, so matching is symmetric.
+    def _fingerprint_budget(self, size: int) -> int:
+        """Per-value fingerprint budget, proportional to the value's size."""
+        floor = self.cfg.taint_max_tokens
+        per_byte = getattr(self.cfg, "taint_fingerprints_per_byte", 0.0)
+        ceiling = getattr(self.cfg, "taint_max_fingerprints", floor)
+        return max(1, min(max(floor, ceiling), max(floor, int(size * per_byte))))
 
-        Encoded variants (base64, URL-safe base64, hex, URL quoting) are added
-        for single tokens, the parts of a "key=value" token, key names and each
-        whole string scalar. Joined windows of consecutive tokens are added in
-        plain form only: they exist to catch a secret split across adjacent
-        tokens, and encoding every window multiplied the count fivefold, which
-        saturated the budget on ordinary file reads. An encoded token or whole
-        value in a sink still matches because its encoded text is itself a
-        plain token or scalar there. Above taint_max_tokens the set carries the
-        saturation marker (fail closed), never a silently truncated set.
+    def _fingerprints(self, value: Any, skip_top=frozenset()) -> Set[str]:
+        """Fingerprints of a value under the selection documented in the module
+        docstring. Source replies and sink arguments use the same rules, so
+        matching is symmetric. Above the byte-aware budget the result is the
+        saturation marker alone (fail closed), never a silently truncated set.
         """
-        out: Set[str] = set()
         scalars = list(_scalar_texts(value))
-        tokens = [tok for scalar in scalars for tok in _TOKEN_RE.findall(scalar)]
-        # Consecutive windows recover short chunks without unrelated siblings
-        # poisoning the combined value. Keys are scanned separately so metadata
-        # does not interrupt a sequence of data values.
-        def encoded_candidates():
-            yield from tokens
-            # "key=value" arrives as one token; the value alone must also match
-            # so it cannot leave without its prefix.
-            for tok in tokens:
-                if "=" in tok:
-                    yield from (part for part in tok.split("=") if part)
-            yield from _key_texts(value, skip_top)
-            yield from scalars
-        def window_candidates():
-            for start in range(len(tokens)):
-                joined = tokens[start]
-                for end in range(start+1, min(len(tokens), start+16)):
-                    joined += tokens[end]
-                    if len(joined) > 512:
-                        break
-                    yield joined
-        min_len, budget = self.cfg.taint_min_token_len, self.cfg.taint_max_tokens
-        def add(variants) -> bool:
-            for variant in sorted(variants):
-                out.add(hashlib.sha256(variant.encode("utf-8")).hexdigest()[:16])
-                if len(out) >= budget:
-                    out.remove(sorted(out)[0])
-                    out.add(_SATURATED)
+        keys = [k for k in _key_texts(value, skip_top)]
+        size = sum(len(x) for x in scalars) + sum(len(k) for k in keys)
+        min_len = self.cfg.taint_min_token_len
+        max_join = max(1, int(getattr(self.cfg, "taint_max_join_tokens", 4)))
+        budget = self._fingerprint_budget(size)
+        out: Set[str] = set()
+
+        def add(text: str) -> bool:
+            if len(text) >= min_len:
+                out.add(_hash(text))
+                if len(out) > budget:
                     return False
             return True
-        for tok in encoded_candidates():
-            if len(tok) >= min_len:
-                raw = tok.encode("utf-8")
-                if not add({tok, base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode().rstrip("="),
-                            raw.hex(), quote(tok, safe="")}):
-                    return out
-        for joined in window_candidates():
-            if len(joined) >= min_len and not add((joined,)):
-                return out
+
+        def sequence(texts, units, depth) -> bool:
+            """C1 + C2 over one token sequence, C3 for its encoded units."""
+            tokens = [tok for text in texts for tok in _TOKEN_RE.findall(text)]
+            decodable = []
+            for unit in units:
+                if not add(unit):
+                    return False
+                decodable.append(unit)
+            for tok in tokens:
+                if not add(tok):
+                    return False
+                decodable.append(tok)
+                if "=" in tok:
+                    for part in tok.split("="):
+                        if part and not add(part):
+                            return False
+                        if part:
+                            decodable.append(part)
+            for start in range(len(tokens)):
+                joined = tokens[start]
+                for end in range(start + 1, min(len(tokens), start + max_join)):
+                    joined += tokens[end]
+                    if len(joined) > _MAX_JOIN_CHARS:
+                        break
+                    if not add(joined):
+                        return False
+            if depth >= _MAX_DECODE_DEPTH:
+                return True
+            for text in texts:
+                compact = "".join(text.split())
+                if compact != text:
+                    decodable.append(compact)
+            seen: Set[str] = set()
+            for unit in decodable:
+                if len(unit) < min_len or unit in seen:
+                    continue
+                seen.add(unit)
+                for decoded in _decodings(unit):
+                    if not sequence([decoded], [decoded], depth + 1):
+                        return False
+            return True
+
+        if not sequence(scalars, scalars + keys, 0):
+            return {_SATURATED}
         return out
 
     def _source_fingerprints(self, result: Any, request_arguments: Any = None) -> Set[str]:
@@ -178,7 +259,23 @@ class TaintEngine:
         return len(fps)
 
     async def _stored_values(self, session_id: str) -> Set[str]:
+        """Every stored fingerprint (diagnostics only; decisions use _lookup)."""
         return {_text(v) for v in await self.redis.smembers(f"tvals:{session_id}")}
+
+    async def _lookup(self, session_id: str, fps: Iterable[str]) -> "TaintLookup":
+        """Membership of the given fingerprints only, plus saturation and
+        emptiness probes; never loads the whole session set."""
+        key = f"tvals:{session_id}"
+        fps = sorted(set(fps) - {_SATURATED})
+        saturated = bool(await self.redis.sismember(key, _SATURATED))
+        nonempty = saturated or bool(await self.redis.exists(key))
+        found: Set[str] = set()
+        if nonempty and fps:
+            for start in range(0, len(fps), _LOOKUP_CHUNK):
+                chunk = fps[start:start + _LOOKUP_CHUNK]
+                flags = await self.redis.smismember(key, chunk)
+                found.update(fp for fp, flag in zip(chunk, flags) if flag)
+        return TaintLookup(saturated, nonempty, found, None)
 
     async def _value_sources(self, session_id: str, fps: Iterable[str]) -> Dict[str, Set[Optional[str]]]:
         """Recorded source tools per fingerprint; None marks unknown provenance."""
@@ -197,6 +294,12 @@ class TaintEngine:
                 found.add(None)
             out[fp] = found
         return out
+
+    async def _matched_sources(self, session_id: str, look: "TaintLookup", fps: Set[str]):
+        """Provenance of matched fingerprints, from the lookup when it carried it."""
+        if look.sources is not None:
+            return {fp: set(look.sources.get(fp) or {None}) for fp in fps}
+        return await self._value_sources(session_id, fps)
 
     def _excepted_arguments(self, tool_name, arguments, parameter_schemas):
         """{argument: (allowed source tools, rules)} for the sink's top-level
@@ -239,10 +342,10 @@ class TaintEngine:
         arg_fps = self._argument_fingerprints(arguments, declared_parameters)
         if not arg_fps:
             return False
-        stored = await self._stored_values(session_id)
-        if _SATURATED in stored or (bool(stored) and _SATURATED in arg_fps):
+        look = await self._lookup(session_id, arg_fps)
+        if look.saturated or (look.nonempty and _SATURATED in arg_fps):
             return True
-        matches = arg_fps & stored
+        matches = set(look.found)
         if not matches:
             return False
         excepted = self._excepted_arguments(tool_name, arguments, parameter_schemas)
@@ -250,7 +353,7 @@ class TaintEngine:
             return True
         others = {k: v for k, v in arguments.items() if k not in excepted}
         other_fps = self._argument_fingerprints(others, declared_parameters)
-        if _SATURATED in other_fps or other_fps & stored:
+        if _SATURATED in other_fps or (await self._lookup(session_id, other_fps)).found:
             return True
         excused: Set[str] = set()
         used = set()
@@ -258,10 +361,11 @@ class TaintEngine:
             own = self._fingerprints(arguments[argument])
             if _SATURATED in own:
                 return True
-            own &= stored
+            own_look = await self._lookup(session_id, own)
+            own = set(own_look.found)
             if not own:
                 continue
-            sources = await self._value_sources(session_id, own)
+            sources = await self._matched_sources(session_id, own_look, own)
             seen: Set[str] = set()
             for fp in own:
                 found = sources.get(fp) or {None}
@@ -313,6 +417,40 @@ class TaintEngine:
             await self.redis.aclose()
         except Exception:
             pass
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _decodings(unit: str):
+    """UTF-8 texts a unit decodes to as base64 (standard or URL-safe, padding
+    optional), hex or percent-encoding. Binary payloads are skipped."""
+    found = []
+    if len(unit) >= 8 and unit.count("=") <= 2 and not unit.startswith("="):
+        body = unit.rstrip("=")
+        if len(body) % 4 != 1:
+            padded = body + "=" * (-len(body) % 4)
+            for pattern, altchars in ((_B64_RE, None), (_B64URL_RE, b"-_")):
+                if pattern.fullmatch(unit):
+                    try:
+                        found.append(base64.b64decode(padded, altchars=altchars, validate=True))
+                    except (ValueError, binascii.Error):
+                        pass
+    if len(unit) >= 12 and _HEX_RE.fullmatch(unit):
+        found.append(bytes.fromhex(unit))
+    texts = []
+    for raw in found:
+        try:
+            texts.append(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            pass
+    if "%" in unit:
+        try:
+            texts.append(unquote(unit, errors="strict"))
+        except UnicodeDecodeError:
+            pass
+    return [t for t in dict.fromkeys(texts) if t and t != unit]
 
 
 def _text(value) -> str:

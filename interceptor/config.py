@@ -107,7 +107,12 @@ class PolicyConfig:
     default_deny_unclassified_sinks: bool = True
     taint_mode: str = "coarse"                 # "coarse" (call-graph) or "value" (value-level IFC, AG-05 deep)
     taint_min_token_len: int = 6               # shortest source token we fingerprint
-    taint_max_tokens: int = 20_000             # fingerprint budget per source reply; above it the session saturates (fail closed)
+    taint_max_tokens: int = 20_000             # minimum fingerprint budget per value; above its budget the session saturates (fail closed)
+    taint_fingerprints_per_byte: float = 1.0   # byte-aware budget: max(taint_max_tokens, size * this), see taint.py
+    taint_max_fingerprints: int = 400_000      # hard ceiling of any one value's budget (a ~1 MB reply saturates)
+    taint_max_join_tokens: int = 4             # longest run of consecutive tokens joined into one fingerprint
+    taint_max_session_fingerprints: int = 1_000_000   # durable per-session cap; above it the session saturates
+    taint_state_retention_seconds: int = 86_400       # durable taint of sessions idle this long may be pruned (>= max token lifetime)
     # Customer-approved value-flow exceptions (see flow_exceptions.py); value mode only.
     flow_exceptions: tuple = ()
 
@@ -233,6 +238,18 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
     cfg.macaroon_required = _bool_env("MACAROON_REQUIRED", False)
     cfg.taint_ttl_seconds = int(os.environ.get("TAINT_TTL_SECONDS", cfg.taint_ttl_seconds))
     cfg.taint_mode = os.environ.get("TAINT_MODE", cfg.taint_mode)
+    cfg.taint_max_tokens = int(os.environ.get("TAINT_MAX_TOKENS", cfg.taint_max_tokens))
+    cfg.taint_fingerprints_per_byte = float(os.environ.get("TAINT_FINGERPRINTS_PER_BYTE", cfg.taint_fingerprints_per_byte))
+    cfg.taint_max_fingerprints = int(os.environ.get("TAINT_MAX_FINGERPRINTS", cfg.taint_max_fingerprints))
+    cfg.taint_max_join_tokens = int(os.environ.get("TAINT_MAX_JOIN_TOKENS", cfg.taint_max_join_tokens))
+    cfg.taint_max_session_fingerprints = int(os.environ.get(
+        "TAINT_MAX_SESSION_FINGERPRINTS", cfg.taint_max_session_fingerprints))
+    cfg.taint_state_retention_seconds = int(os.environ.get(
+        "TAINT_STATE_RETENTION_SECONDS", cfg.taint_state_retention_seconds))
+    if (cfg.taint_max_tokens <= 0 or cfg.taint_fingerprints_per_byte < 0 or cfg.taint_max_fingerprints <= 0
+            or not 1 <= cfg.taint_max_join_tokens <= 16 or cfg.taint_max_session_fingerprints <= 0
+            or cfg.taint_state_retention_seconds < 3600):
+        raise ValueError("Invalid taint fingerprint or retention settings")
     cfg.dlp_egress_enabled = _bool_env("DLP_EGRESS_ENABLED", cfg.dlp_egress_enabled)
     cfg.method_allowlist_enforce = _bool_env("METHOD_ALLOWLIST_ENFORCE", cfg.method_allowlist_enforce)
     cfg.mcp_allowed_origins = {origin.strip() for origin in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",") if origin.strip()}
