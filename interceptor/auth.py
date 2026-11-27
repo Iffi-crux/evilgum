@@ -15,8 +15,11 @@ could forge an admin token. This module:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import List, Optional
 from urllib.parse import urlsplit
@@ -34,6 +37,7 @@ _BANNED_SECRETS = {
     "anti_gravity_root_key", "",
 }
 _MIN_SECRET_LEN = 32
+_POOL_LOCK = threading.Lock()
 
 
 class AuthError(Exception):
@@ -64,8 +68,11 @@ class Principal:
 
 
 class JwtVerifier:
+    JWKS_CONCURRENCY = 4
+
     def __init__(self, cfg: PolicyConfig):
         self.required_recovery_epoch = None
+        self._jwks_pool = None
         self.cfg = cfg
         self.alg = cfg.jwt_alg
         if cfg.env == "prod" and self.alg.upper() not in {"RS256", "ES256"}:
@@ -118,6 +125,22 @@ class JwtVerifier:
                 "Refusing to start: GATEWAY_JWT_PUBLIC_KEY (PEM) is required for asymmetric JWT."
             )
         return pub_key
+
+    async def verify_async(self, token: str) -> Principal:
+        """verify() without blocking the event loop. Static keys are checked
+        inline (pure CPU, microseconds). With a JWKS URL, PyJWKClient may fetch
+        the key set synchronously (cache expiry or an unknown kid), so the call
+        runs on a dedicated pool of JWKS_CONCURRENCY threads: a slow IdP queues
+        token checks there instead of stalling the loop or the default executor.
+        PyJWT >= 2.10 also rate-limits refetches triggered by unknown kids."""
+        if getattr(self, "_jwk_client", None) is None:
+            return self.verify(token)
+        if getattr(self, "_jwks_pool", None) is None:
+            with _POOL_LOCK:
+                if getattr(self, "_jwks_pool", None) is None:
+                    self._jwks_pool = ThreadPoolExecutor(max_workers=self.JWKS_CONCURRENCY,
+                                                         thread_name_prefix="evilgum-jwks")
+        return await asyncio.get_running_loop().run_in_executor(self._jwks_pool, self.verify, token)
 
     def verify(self, token: str) -> Principal:
         try:

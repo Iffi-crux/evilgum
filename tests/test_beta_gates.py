@@ -18,12 +18,18 @@ def test_direct_unpinned_call_never_reaches_upstream(build):
     assert not upstream.called
 
 def test_pin_requires_observation_and_drift_stays_quarantined(build):
-    upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL]}})
+    sent = []
+    def respond(message):
+        sent.append(message["method"])
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"tools": [TOOL]}}
+    upstream = FakeUpstream(respond)
     app, deps, upstream, priv = build(roles={"agent-1": ["read_file"]}, upstream=upstream,
                                     schema_locks={"read_file": compute_hash(TOOL)})
     with TestClient(app) as client:
-        assert post(client, priv, CALL).json()["error"]["code"] == -32002
-        assert not upstream.called
+        # Unobserved pin (e.g. after a restart): the gateway re-observes the
+        # live upstream definition before the first call is forwarded.
+        assert "result" in post(client, priv, CALL).json()
+        assert sent == ["tools/list", "tools/call"]
         listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         assert "result" in post(client, priv, listing).json()
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"content": []}}
@@ -95,14 +101,20 @@ def test_real_admin_routes_cannot_read_or_mutate_other_tenant(build, monkeypatch
         asyncio.run(engine.dispose())
 
 def test_non_listing_response_cannot_verify_a_pin(build):
-    upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL]}})
+    sent = []
+    def respond(message):
+        sent.append(message["method"])
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"content": [TOOL]}}
+    upstream = FakeUpstream(respond)
     app, deps, upstream, priv = build(roles={"agent-1": ["read_file"]}, upstream=upstream,
                                     schema_locks={"read_file": compute_hash(TOOL)})
     with TestClient(app) as client:
         post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
-        upstream.called = False
+        sent.clear()
+        # The gateway's own re-observation gets a non-listing reply: no pin is
+        # verified and the call itself is never forwarded.
         assert post(client, priv, CALL).json()["error"]["code"] == -32002
-        assert not upstream.called
+        assert sent == ["tools/list"]
 
 def test_later_drift_is_quarantined_even_if_first_tool_is_unpinned(build):
     upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [

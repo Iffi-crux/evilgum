@@ -140,7 +140,8 @@ def build_production_app(*, verifier_factory=JwtVerifier):
     r_taint = redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
     r_rate = redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
 
-    rbac = RbacEngine(sqlalchemy_role_loader, cache_ttl=0.0)
+    # A few seconds of caching; admin role writes invalidate immediately.
+    rbac = RbacEngine(sqlalchemy_role_loader, cache_ttl=float(os.environ.get("RBAC_CACHE_TTL_SECONDS", "2")))
     action_policy_path = os.environ.get("ACTION_POLICY_PATH")
     action_policy_required = os.environ.get("ACTION_POLICY_REQUIRED", "false").lower() in ("1", "true", "yes", "on")
     if action_policy_required and not action_policy_path:
@@ -266,7 +267,11 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         rbac=rbac,
         rate_limiter=RedisTokenBucketRateLimiter(100, 50.0, redis_client=r_rate),
         waf=SemanticWaf(analyzer=PresidioAnalyzer(), max_bytes=cfg.dlp_max_bytes,
-                        dlp_enabled=cfg.dlp_egress_enabled, fail_closed=True),
+                        dlp_enabled=cfg.dlp_egress_enabled, fail_closed=True,
+                        inspect_max_bytes=cfg.waf_inspect_bytes, max_nodes=cfg.waf_max_nodes,
+                        max_decode_candidates=cfg.waf_max_decode_candidates,
+                        inspect_time_budget=cfg.waf_time_budget_seconds,
+                        workers=cfg.waf_inspection_workers),
         schema_lock=SchemaLock.load(os.environ.get("SCHEMA_LOCK_PATH", "mcp-lock.json"), enforce=cfg.schema_lock_enforce, learn=cfg.schema_lock_learn),
         egress=EgressGuard(),
         http_client=http_client,
@@ -277,7 +282,8 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         metrics=MetricsCollector(),
         action_policy=action_policy,
         runtime_security=runtime_security,
-        identity_registry=IdentityRegistry(data_dir / "security.db"),
+        identity_registry=IdentityRegistry(data_dir / "security.db",
+            cache_ttl=float(os.environ.get("IDENTITY_CACHE_TTL_SECONDS", "2"))),
         audit_governance=audit_governance,
         safe_fetch=safe_fetch,
         output_provenance=output_provenance,

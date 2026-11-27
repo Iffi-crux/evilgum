@@ -80,6 +80,10 @@ def _read_target(element) -> Any:
     return params.get("uri") if element.get("method") == "resources/read" else params.get("name")
 
 
+class AuthorizationUnavailable(Exception):
+    """The role store failed after dispatch; the response is withheld (503)."""
+
+
 def fault(req_id: Any, code: int, message: str) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
@@ -138,6 +142,23 @@ def _params(el: Any) -> Dict[str, Any]:
 
 def _args(params: Dict[str, Any]) -> Any:
     return params.get("arguments", {})
+
+
+async def _identity_authorize(registry, principal) -> None:
+    """Identity lifecycle check without blocking the event loop on SQLite."""
+    authorize_async = getattr(registry, "authorize_async", None)
+    if authorize_async is not None:
+        await authorize_async(principal.tenant_id, principal.agent_id, principal.issued_at)
+    else:
+        registry.authorize(principal.tenant_id, principal.agent_id, principal.issued_at)
+
+
+async def _waf_ingress(waf, arguments) -> Optional[str]:
+    """Ingress inspection runs on the WAF's bounded inspection pool when it has one."""
+    inspect_async = getattr(waf, "inspect_ingress_async", None)
+    if inspect_async is not None:
+        return await inspect_async(arguments)
+    return waf.inspect_ingress(arguments)
 
 
 def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
@@ -221,16 +242,16 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 cfg, scopes=cfg.oauth_base_scopes)} if oauth_request else None)
             raise HTTPException(status_code=401, detail="missing bearer token", headers=headers)
         try:
-            principal = deps.verifier.verify(header[7:].strip())
+            verify_async = getattr(deps.verifier, "verify_async", None)
+            principal = (await verify_async(header[7:].strip()) if verify_async is not None
+                         else deps.verifier.verify(header[7:].strip()))
         except AuthError as e:
             headers = ({"WWW-Authenticate": bearer_challenge(
                 cfg, error="invalid_token", scopes=cfg.oauth_base_scopes)} if oauth_request else None)
             raise HTTPException(status_code=401, detail=str(e), headers=headers)
         if deps.identity_registry is not None:
             try:
-                deps.identity_registry.authorize(
-                    principal.tenant_id, principal.agent_id, principal.issued_at
-                )
+                await _identity_authorize(deps.identity_registry, principal)
             except Exception as exc:
                 from interceptor.identity_registry import IdentityDisabled
                 if isinstance(exc, IdentityDisabled):
@@ -449,7 +470,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             d = deny(E_RBAC, "Unauthorized resource or prompt access.")
             if d is not None:
                 return d
-        waf_err = deps.waf.inspect_ingress({"uri": target} if reading else (params.get("arguments") or {}))
+        waf_err = await _waf_ingress(deps.waf, {"uri": target} if reading else (params.get("arguments") or {}))
         if waf_err:
             d = deny(E_WAF, waf_err)
             if d is not None:
@@ -461,11 +482,92 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         record("allow_" + kind, principal, method, 0, detail)
         return None
 
-    async def _authorize_element(principal: Principal, el: Dict[str, Any], macaroon_token: Optional[str]) -> Optional[Dict[str, Any]]:
+    # Pin observations live in memory. After a restart a pinned tool is not
+    # callable until its live upstream definition is matched again; rather than
+    # trusting a persisted "verified" flag (the upstream may have changed while
+    # the gateway was down), the first call re-observes the upstream listing.
+    # Single-flight with a cooldown, so callers cannot drive upstream load.
+    reverify_state = {"lock": None, "last": float("-inf")}
+    REVERIFY_COOLDOWN_SECONDS = 5.0
+
+    async def reverify_pins(principal: Principal, tool_name: str, transport: tuple) -> None:
+        standard_mcp = transport[0]
+        if deps.upstream_sessions is not None or deps.http_client is None:
+            return  # session-bound upstreams are observed only through tools/list
+        if reverify_state["lock"] is None:
+            reverify_state["lock"] = asyncio.Lock()
+        async with reverify_state["lock"]:
+            if not deps.schema_lock.needs_observation(tool_name):
+                return  # a concurrent request already re-observed it
+            now = time.monotonic()
+            if now - reverify_state["last"] < REVERIFY_COOLDOWN_SECONDS:
+                return
+            reverify_state["last"] = now
+            message = {"jsonrpc": "2.0", "id": "evilgum-pin-reverify", "method": "tools/list", "params": {}}
+            try:
+                if standard_mcp:
+                    from interceptor.mcp_transport import LEGACY_VERSION
+                    response = await forward_json(deps.http_client, cfg, message,
+                                                  protocol_version=LEGACY_VERSION,
+                                                  approved=_approved_features(deps))
+                else:
+                    upstream = await deps.http_client.post(cfg.upstream_url, json=message)
+                    upstream.raise_for_status()
+                    response = upstream.json()
+                tools = response["result"]["tools"]
+                if not isinstance(tools, list):
+                    raise ValueError("invalid tool listing")
+            except Exception as exc:
+                logger.warning("schema pin re-observation failed: %s", exc.__class__.__name__)
+                record("schema_reverify_failed", principal, tool_name, E_SCHEMA, exc.__class__.__name__)
+                return
+            for tool in tools:
+                if isinstance(tool, dict) and tool.get("name") in deps.schema_lock.locks:
+                    verdict = deps.schema_lock.check(tool)
+                    if not verdict.ok and not getattr(verdict, "hidden", False):
+                        dispatch_alert("SchemaDriftRugPull", verdict.reason)
+            record("schema_reverify", principal, tool_name, 0, "approved pins re-observed upstream")
+
+    def macaroon_denial(principal: Principal, el: Dict[str, Any], macaroon_token: Optional[str],
+                        tool_name: Optional[str], arguments: Any) -> Optional[Dict[str, Any]]:
+        """A capability token is a restriction: once presented, every caveat it
+        carries (tool, tenant, agent, session, method, expiry, privilege,
+        resource) must hold for this element, and unknown caveats deny."""
+        method = el.get("method")
+        subject = tool_name or method
+        if macaroon_token:
+            if deps.macaroon is None:
+                reason = "macaroon evaluation unavailable"
+            else:
+                try:
+                    deps.macaroon.authorize(
+                        macaroon_token, tool=tool_name, tenant=principal.tenant_id,
+                        agent=principal.agent_id, session=principal.session_id, method=method,
+                        arguments=arguments,
+                        privilege=("write" if tool_name and cfg.is_sink(tool_name) else "read"))
+                    return None
+                except SecurityError as exc:
+                    reason = str(exc)
+            record("deny_macaroon", principal, subject, E_MACAROON, reason)
+            return blocks(fault(el.get("id"), E_MACAROON,
+                                f"ANTI_GRAVITY_INTERCEPT: Macaroon verification failed: {reason}."))
+        if cfg.macaroon_required and deps.macaroon is not None:
+            record("deny_macaroon", principal, subject, E_MACAROON, "required")
+            return blocks(fault(el.get("id"), E_MACAROON, "ANTI_GRAVITY_INTERCEPT: Macaroon required."))
+        return None
+
+    async def _authorize_element(principal: Principal, el: Dict[str, Any], macaroon_token: Optional[str],
+                                 transport: Optional[tuple] = None) -> Optional[Dict[str, Any]]:
         """Run non-stateful checks for one element. Returns a fault dict if denied, else None."""
         req_id = el.get("id")
         method = el.get("method")
         if method in SOURCE_READ_METHODS:
+            params = _params(el)
+            d = macaroon_denial(principal, el, macaroon_token, None,
+                                {"uri": params.get("uri")} if method == "resources/read"
+                                else params.get("arguments"))
+            if d is not None:
+                return d
             return await _authorize_source_read(principal, el)
         if method != "tools/call":
             return None
@@ -477,27 +579,17 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             return blocks(fault(req_id, E_INVALID, "Tool arguments must be an object"))
 
         # WAF ingress (detection only, never mutates what we forward)
-        waf_err = deps.waf.inspect_ingress(arguments)
+        waf_err = await _waf_ingress(deps.waf, arguments)
         if waf_err:
             record("deny_waf", principal, tool_name, E_WAF, waf_err)
             d = blocks(fault(req_id, E_WAF, f"ANTI_GRAVITY_INTERCEPT: {waf_err}"))
             if d is not None:
                 return d
 
-        # Macaroon: verify signature before trusting caveats
-        if macaroon_token:
-            try:
-                deps.macaroon.verify(macaroon_token) if deps.macaroon else None
-            except SecurityError:
-                record("deny_macaroon", principal, tool_name, E_MACAROON, "verification failed")
-                d = blocks(fault(req_id, E_MACAROON, "ANTI_GRAVITY_INTERCEPT: Macaroon verification failed."))
-                if d is not None:
-                    return d
-        elif cfg.macaroon_required and deps.macaroon is not None:
-            record("deny_macaroon", principal, tool_name, E_MACAROON, "required")
-            d = blocks(fault(req_id, E_MACAROON, "ANTI_GRAVITY_INTERCEPT: Macaroon required."))
-            if d is not None:
-                return d
+        # Macaroon: verify the signature, then enforce every caveat.
+        d = macaroon_denial(principal, el, macaroon_token, tool_name, arguments)
+        if d is not None:
+            return d
 
         # RBAC — fail CLOSED if the role store is unreachable (AG-CHAOS).
         try:
@@ -535,6 +627,9 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     return d
             elif deps.action_policy.enabled:
                 record("allow_action", principal, tool_name, 0, decision.audit_detail())
+        needs_observation = getattr(deps.schema_lock, "needs_observation", None)
+        if transport is not None and callable(needs_observation) and needs_observation(tool_name):
+            await reverify_pins(principal, tool_name, transport)
         verdict = deps.schema_lock.check_call(tool_name)
         if not verdict.ok:
             record("deny_schema", principal, tool_name, E_SCHEMA, verdict.reason)
@@ -714,7 +809,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         # checks run and record would-blocks but never return a denial.
         if not OFF:
             for el in elements:
-                denial = await _authorize_element(principal, el, macaroon_token)
+                denial = await _authorize_element(principal, el, macaroon_token,
+                                                  transport=(standard_mcp, protocol_version))
                 if denial is not None:
                     return JSONResponse(denial)   # fail closed; nothing forwarded
 
@@ -863,7 +959,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             # before dispatch; stale workers and offboarded identities fail closed.
             if deps.identity_registry is not None:
                 try:
-                    deps.identity_registry.authorize(principal.tenant_id, principal.agent_id, principal.issued_at)
+                    await _identity_authorize(deps.identity_registry, principal)
                 except Exception:
                     raise HTTPException(403, 'Workload identity no longer authorized')
             enforce_workload(principal)
@@ -967,51 +1063,72 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 return JSONResponse(fault(parsed.get("id"), E_UPSTREAM,
                     "Provider outcome could not be verified. Execution may have occurred; do not automatically retry."), status_code=502)
 
-        # Post-process (handle batch or single response symmetrically).
-        resp_list = rpc_resp if isinstance(rpc_resp, list) else [rpc_resp]
+        # Everything below runs after the upstream call. A failure here must
+        # never look like a rejected request: the tool may already have run.
+        try:
+            # Post-process (handle batch or single response symmetrically).
+            resp_list = rpc_resp if isinstance(rpc_resp, list) else [rpc_resp]
 
-        # Value-level IFC (R9): fingerprint what source tools returned so a later
-        # sink carrying that data can be blocked precisely.
-        if cfg.taint_mode == "value":
-            by_id = {r.get("id"): r for r in resp_list if isinstance(r, dict)}
-            for el in tool_calls:
-                name = _params(el).get("name", "")
-                if cfg.is_source(name):
+            # Value-level IFC (R9): fingerprint what source tools returned so a later
+            # sink carrying that data can be blocked precisely.
+            if cfg.taint_mode == "value":
+                by_id = {r.get("id"): r for r in resp_list if isinstance(r, dict)}
+                for el in tool_calls:
+                    name = _params(el).get("name", "")
+                    if cfg.is_source(name):
+                        r = by_id.get(el.get("id"))
+                        if r and isinstance(r, dict) and "result" in r:
+                            await deps.taint.capture_source_output(session_id, r["result"],
+                                                                   _params(el).get("arguments"), source_tool=name)
+                for el in source_reads:
                     r = by_id.get(el.get("id"))
                     if r and isinstance(r, dict) and "result" in r:
-                        await deps.taint.capture_source_output(session_id, r["result"],
-                                                               _params(el).get("arguments"), source_tool=name)
-            for el in source_reads:
-                r = by_id.get(el.get("id"))
-                if r and isinstance(r, dict) and "result" in r:
-                    echoed = ({"uri": _params(el).get("uri")} if el["method"] == "resources/read"
-                              else _params(el).get("arguments"))
-                    # Recorded under the method name: tool names cannot contain "/",
-                    # so no tool flow exception can ever excuse resource/prompt data.
-                    await deps.taint.capture_source_output(session_id, r["result"], echoed,
-                                                           source_tool=el["method"])
+                        echoed = ({"uri": _params(el).get("uri")} if el["method"] == "resources/read"
+                                  else _params(el).get("arguments"))
+                        # Recorded under the method name: tool names cannot contain "/",
+                        # so no tool flow exception can ever excuse resource/prompt data.
+                        await deps.taint.capture_source_output(session_id, r["result"], echoed,
+                                                               source_tool=el["method"])
 
-        out = []
-        for response in resp_list:
-            method = next((el["method"] for el in elements
-                           if "id" in el and isinstance(response, dict)
-                           and el["id"] == response.get("id")), None)
-            original = next((el for el in elements if "id" in el and isinstance(response, dict)
-                             and el["id"] == response.get("id")), None)
-            tool_name = (_params(original).get("name") if original and method == "tools/call" else None)
-            out.append(await self_post_process(response, principal, deps, cfg, dispatch_alert, method, tool_name,
-                                               _params(original) if original else None))
-        if output_observation is not None and len(out) == 1 and isinstance(out[0].get("result"), dict):
-            result = out[0]["result"]
-            metadata = result.get("_meta")
-            result["_meta"] = dict(metadata) if isinstance(metadata, dict) else {}
-            # Reserved gateway field: never accept upstream assertions of trust.
-            result["_meta"]["io.faseel.evilgum/output-provenance"] = provenance
-        response_error = next((r["error"] for r in out if isinstance(r, dict) and "error" in r), None)
-        record("response_error" if response_error else "allow", principal,
-               ",".join(_params(e).get("name", "") for e in tool_calls) or None,
-               response_error.get("code", E_UPSTREAM) if response_error else 0)
-        return JSONResponse(out if isinstance(rpc_resp, list) else out[0])
+            out = []
+            for response in resp_list:
+                method = next((el["method"] for el in elements
+                               if "id" in el and isinstance(response, dict)
+                               and el["id"] == response.get("id")), None)
+                original = next((el for el in elements if "id" in el and isinstance(response, dict)
+                                 and el["id"] == response.get("id")), None)
+                tool_name = (_params(original).get("name") if original and method == "tools/call" else None)
+                out.append(await self_post_process(response, principal, deps, cfg, dispatch_alert, method, tool_name,
+                                                   _params(original) if original else None))
+            if output_observation is not None and len(out) == 1 and isinstance(out[0].get("result"), dict):
+                result = out[0]["result"]
+                metadata = result.get("_meta")
+                result["_meta"] = dict(metadata) if isinstance(metadata, dict) else {}
+                # Reserved gateway field: never accept upstream assertions of trust.
+                result["_meta"]["io.faseel.evilgum/output-provenance"] = provenance
+            response_error = next((r["error"] for r in out if isinstance(r, dict) and "error" in r), None)
+            record("response_error" if response_error else "allow", principal,
+                   ",".join(_params(e).get("name", "") for e in tool_calls) or None,
+                   response_error.get("code", E_UPSTREAM) if response_error else 0)
+            return JSONResponse(out if isinstance(rpc_resp, list) else out[0])
+        except AuthorizationUnavailable as exc:
+            logger.error("RBAC store down after dispatch, withholding: %s", exc)
+            try:
+                record("deny_rbac", principal, None, E_RBAC, "store unavailable after dispatch")
+            except Exception:
+                logger.error("audit append failed after dispatch")
+            return JSONResponse(fault(parsed.get("id") if isinstance(parsed, dict) else None, E_RBAC,
+                "ANTI_GRAVITY_INTERCEPT: Authorization unavailable; response withheld (fail-closed)."),
+                status_code=503)
+        except Exception as exc:
+            logger.exception("post-dispatch processing failed: %s", exc)
+            try:
+                record("post_dispatch_error", principal, None, E_UPSTREAM, exc.__class__.__name__)
+            except Exception:
+                logger.error("audit append failed after dispatch")
+            return JSONResponse(fault(parsed.get("id") if isinstance(parsed, dict) else None, E_UPSTREAM,
+                "Post-dispatch processing failed; response withheld. Execution may have occurred; "
+                "do not automatically retry."), status_code=502)
 
     @app.api_route("/mcp", methods=["GET", "DELETE"])
     async def unsupported_stream(request: Request, principal: Principal = Depends(current_principal)):
@@ -1168,7 +1285,10 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
         # cursor left here would expose upstream paging and an incomplete list.
         if result.pop("nextCursor", None) is not None:
             return fault(rpc_resp.get("id"), E_UPSTREAM, "Paginated upstream tool listing is unsupported here")
-        allowed = await deps.rbac.allowed_tools(principal.agent_id, tenant_id=principal.tenant_id)
+        try:
+            allowed = await deps.rbac.allowed_tools(principal.agent_id, tenant_id=principal.tenant_id)
+        except Exception as exc:
+            raise AuthorizationUnavailable("RBAC store unavailable during tools/list") from exc
         workload_tools = deps.workloads.tools(principal) if deps.workloads is not None else None
         filtered = []
         denial = None
@@ -1183,6 +1303,8 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
             if not (("*" in allowed or name in allowed) and (workload_tools is None or name in workload_tools)):
                 continue
             verdict = deps.schema_lock.check(tool)
+            if not verdict.ok and getattr(verdict, "hidden", False):
+                continue  # offered upstream but never approved: hidden, not drift
             if not verdict.ok:
                 dispatch_alert("SchemaDriftRugPull", verdict.reason)
                 denial = fault(rpc_resp.get("id"), E_SCHEMA, f"ANTI_GRAVITY_INTERCEPT: {verdict.reason}")
@@ -1200,5 +1322,8 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
             return fault(rpc_resp.get("id"), E_SCHEMA,
                 f"ANTI_GRAVITY_INTERCEPT: {verdict.reason}")
 
-    # tools/call response: egress redaction (AG-09)
+    # tools/call response: egress redaction (AG-09), off the event loop.
+    scan_async = getattr(deps.waf, "scan_egress_async", None)
+    if scan_async is not None:
+        return await scan_async(rpc_resp)
     return deps.waf.scan_egress(rpc_resp)

@@ -48,6 +48,9 @@ class Verdict:
     ok: bool
     reason: str = ""
     newly_pinned: bool = False
+    # Not approved here (no pin): the caller hides the tool. It is never
+    # callable, but its presence upstream is neither drift nor an attack.
+    hidden: bool = False
 
 
 # Quarantine keys for non-tool definitions share the durable quarantine table.
@@ -68,6 +71,10 @@ class SchemaLock:
         self.durable_state = None
         self.input_validators = {}
         self.output_validators = {}
+        # Compiled (input, output) validators keyed by the definition's pin
+        # hash. The hash covers both schemas, so a cache hit is exactly the
+        # reviewed definition; only approved hashes are ever cached.
+        self._compiled: Dict[str, tuple] = {}
         # Resources and prompts are opt-in grants, independent of enforce/learn:
         # only an explicit pin approves one, and it is never learned.
         self.prompt_locks = dict(prompts or {})
@@ -154,30 +161,37 @@ class SchemaLock:
                 self.durable_state.quarantine(name)
             return Verdict(ok=False, reason=f"schema drift on '{name}'")
 
+        if expected is None and not self.learn:
+            if self.enforce:
+                return Verdict(ok=False, reason=f"tool '{name}' is not pinned in the schema lock",
+                               hidden=True)
+            return Verdict(ok=True)
+
         # Cache only successfully observed, supported schemas. Never weaken a
         # constraint for compatibility and never resolve external references.
-        try:
-            from interceptor.input_schema import compile_input_schema
-            validator = compile_input_schema(tool.get('inputSchema', tool.get('input_schema', {})))
-            output_schema = tool.get('outputSchema', tool.get('output_schema'))
-            output_validator = compile_input_schema(output_schema) if output_schema is not None else None
-        except Exception:
-            self.input_validators.pop(name, None)
-            self.output_validators.pop(name, None)
-            self.verified.discard(name)
-            return Verdict(False, "Unsupported or invalid input schema; tool unavailable")
+        compiled = self._compiled.get(computed)
+        if compiled is None:
+            try:
+                from interceptor.input_schema import compile_input_schema
+                validator = compile_input_schema(tool.get('inputSchema', tool.get('input_schema', {})))
+                output_schema = tool.get('outputSchema', tool.get('output_schema'))
+                output_validator = compile_input_schema(output_schema) if output_schema is not None else None
+            except Exception:
+                self.input_validators.pop(name, None)
+                self.output_validators.pop(name, None)
+                self.verified.discard(name)
+                return Verdict(False, "Unsupported or invalid input schema; tool unavailable")
+            compiled = (validator, output_validator)
+            self._compiled[computed] = compiled
+        validator, output_validator = compiled
 
-        if expected is None:
-            if self.learn:
-                self.locks[name] = computed
-                self.verified.add(name)
-                self.input_validators[name] = validator
-                if output_validator is not None:
-                    self.output_validators[name] = output_validator
-                return Verdict(ok=True, newly_pinned=True)
-            if self.enforce:
-                return Verdict(ok=False, reason=f"tool '{name}' is not pinned in the schema lock")
-            return Verdict(ok=True)
+        if expected is None:  # learning mode
+            self.locks[name] = computed
+            self.verified.add(name)
+            self.input_validators[name] = validator
+            if output_validator is not None:
+                self.output_validators[name] = output_validator
+            return Verdict(ok=True, newly_pinned=True)
 
         self.verified.add(name)
         self.input_validators[name] = validator
@@ -186,6 +200,12 @@ class SchemaLock:
         else:
             self.output_validators.pop(name, None)
         return Verdict(ok=True)
+
+    def needs_observation(self, name: str) -> bool:
+        """A pinned, unquarantined tool not yet matched against the upstream
+        definition in this process (for example, just after a restart)."""
+        return (self.enforce and isinstance(name, str) and name in self.locks
+                and name not in self.verified and name not in self.quarantined)
 
     def export(self) -> Dict[str, Dict[str, str]]:
         exported = {"tools": dict(self.locks)}
