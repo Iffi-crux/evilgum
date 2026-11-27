@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from interceptor.approvals import argument_digest
 from interceptor.security_storage import ClosingConnection
@@ -146,8 +146,12 @@ class WorkflowApprovalStore:
         action: str,
         resources: Dict[str, Any],
         arguments: Dict[str, Any],
+        node_id: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[str]]:
-        """Atomically validates and consumes a one-time workflow approval grant."""
+        """Atomically validates and consumes a one-time workflow approval grant.
+
+        node_id, when the caller names its approval node, must match the node
+        the grant was issued for."""
         if not token or not isinstance(token, str):
             return False, "missing token", None
 
@@ -161,7 +165,7 @@ class WorkflowApprovalStore:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 """
-                SELECT id, tenant, workflow_id, run_id, tool, action, resources, args_digest, expires, consumed
+                SELECT id, tenant, workflow_id, run_id, node_id, tool, action, resources, args_digest, expires, consumed
                 FROM workflow_approvals
                 WHERE token_hash = ?
                 """,
@@ -172,7 +176,7 @@ class WorkflowApprovalStore:
                 db.rollback()
                 return False, "unknown workflow approval grant", None
 
-            grant_id, t, wid, rid, tl, act, res, argd, exp, used = row
+            grant_id, t, wid, rid, nid, tl, act, res, argd, exp, used = row
 
             if used:
                 db.rollback()
@@ -182,7 +186,8 @@ class WorkflowApprovalStore:
                 db.rollback()
                 return False, "workflow approval grant expired", None
 
-            if (t, wid, rid, tl, act, res, argd) != (tenant, workflow_id, run_id, tool, action, res_json, args_dig):
+            if ((t, wid, rid, tl, act, res, argd) != (tenant, workflow_id, run_id, tool, action, res_json, args_dig)
+                    or (node_id is not None and nid != node_id)):
                 db.rollback()
                 return False, "coordinates mismatch (workflow_id, run_id, tool, action, resources, or arguments)", None
 
@@ -266,6 +271,7 @@ class WorkflowApprovalGuard:
         run_id = headers.get("x-evilgum-workflow-run-id", "")
         execution_path = headers.get("x-evilgum-execution-path", "workflow_node")
         approval_token = headers.get("x-evilgum-workflow-approval", "")
+        node_id = headers.get("x-evilgum-workflow-node-id") or None
 
         tenant = getattr(principal, "tenant_id", "")
         agent = getattr(principal, "agent_id", "")
@@ -313,6 +319,7 @@ class WorkflowApprovalGuard:
             action=action,
             resources=resources,
             arguments=arguments,
+            node_id=node_id,
         )
 
         if not ok:
@@ -340,3 +347,84 @@ class WorkflowApprovalGuard:
             })
 
         return grant_id
+
+
+# --- Production wiring -------------------------------------------------------
+
+DEFAULT_ACTION = "tools/call"
+
+
+class WorkflowApprovalGate:
+    """Which tools need a workflow grant, and the exact coordinates a grant binds.
+
+    A tool requires a grant when it is listed in the gateway's workflow-approval
+    protection pack or its action-policy binding sets require_workflow_approval.
+    Bound tools use the action and resources the action policy extracts;
+    other tools bind the action "tools/call" and the resource {"tool": name}.
+    The same coordinates are used to issue and to consume a grant, so a grant
+    only ever authorizes the exact call (arguments included) it was issued for.
+    """
+
+    def __init__(self, store: WorkflowApprovalStore, *, tools: Iterable[str] = (), action_policy: Any = None,
+                 audit: Optional[Callable[[Dict[str, Any]], None]] = None):
+        self.store = store
+        self.tools = frozenset(tools)
+        self.action_policy = action_policy
+        self.guard = WorkflowApprovalGuard(store, audit=audit)
+
+    def _binding(self, tool: str) -> Any:
+        policy = self.action_policy
+        if policy is None or not getattr(policy, "enabled", False):
+            return None
+        return policy.bindings.get(tool)
+
+    def required(self, tool: str, binding: Any = None) -> bool:
+        if tool in self.tools:
+            return True
+        binding = self._binding(tool) if binding is None else binding
+        return isinstance(binding, Mapping) and binding.get("require_workflow_approval") is True
+
+    def coordinates(self, tool: str, arguments: Any) -> Tuple[str, Dict[str, str]]:
+        if not isinstance(arguments, Mapping):
+            raise WorkflowApprovalRequired("tool arguments must be an object")
+        if isinstance(self._binding(tool), Mapping):
+            from interceptor.action_policy import ActionPolicyError
+            try:
+                return self.action_policy.coordinates(tool, arguments)
+            except ActionPolicyError as exc:
+                raise WorkflowApprovalRequired(str(exc)) from None
+        return DEFAULT_ACTION, {"tool": tool}
+
+    def enforce(self, principal: Any, tool: str, action: str, resources: Dict[str, Any], arguments: Dict[str, Any],
+                headers: Any, binding: Any, audit_sink: Optional[Callable[[Dict[str, Any]], None]] = None) -> Optional[str]:
+        """RuntimeSecurity contract: coordinates come from the policy decision."""
+        if not self.required(tool, binding if isinstance(binding, Mapping) else None):
+            return None
+        return self.guard.enforce(principal, tool, action, resources, arguments, headers,
+                                  {"require_workflow_approval": True}, audit_sink=audit_sink)
+
+    def enforce_calls(self, principal: Any, tool_calls: List[Dict[str, Any]], headers: Any, *, single: bool,
+                      audit_sink: Optional[Callable[[Dict[str, Any]], None]] = None) -> List[Optional[str]]:
+        """Gateway dispatch path used when runtime security is not configured."""
+        needed = [el for el in tool_calls
+                  if isinstance(el.get("params"), Mapping) and self.required(str(el["params"].get("name", "")))]
+        if not needed:
+            return []
+        # One grant authorizes one call; batches would make that ambiguous.
+        if not single or len(tool_calls) != 1:
+            raise WorkflowApprovalRequired("workflow-approved tools require a single MCP tool call")
+        params = needed[0]["params"]
+        tool, arguments = str(params.get("name", "")), params.get("arguments", {})
+        action, resources = self.coordinates(tool, arguments)
+        return [self.enforce(principal, tool, action, resources, dict(arguments), headers, None,
+                             audit_sink=audit_sink)]
+
+    def issue(self, *, tenant: str, workflow_id: str, run_id: str, node_id: str, tool: str,
+              arguments: Any, approver: str, ttl_seconds: int = 300) -> Dict[str, Any]:
+        if not self.required(tool):
+            raise WorkflowApprovalError("tool does not require workflow approval")
+        action, resources = self.coordinates(tool, arguments)
+        grant = self.store.issue_workflow_approval(
+            tenant=tenant, workflow_id=workflow_id, run_id=run_id, node_id=node_id, tool=tool, action=action,
+            resources=resources, arguments=dict(arguments), approver=approver, ttl_seconds=ttl_seconds)
+        return {**grant, "resource_digest": argument_digest(resources), "argument_digest": argument_digest(dict(arguments))}

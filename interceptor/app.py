@@ -169,9 +169,14 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         raise RuntimeError('Mandatory mediation requires runtime security')
     if runtime_enabled not in {"true", "false"}:
         raise RuntimeError("RUNTIME_SECURITY_ENABLED must be true or false")
-    guarded = any(b.get("require_approval") or b.get("require_delegation") for b in action_policy.bindings.values())
+    guarded = any(b.get("require_approval") or b.get("require_delegation") or b.get("require_workflow_approval")
+                  for b in action_policy.bindings.values())
     if guarded and runtime_enabled != "true":
         raise RuntimeError("Guarded action bindings require runtime security")
+    # --- protection packs (config.yaml "protections"; malformed packs refuse to start) ---
+    from interceptor.protection_packs import configured_protections, require_pinned
+    protections = configured_protections(os.environ.get("CONFIG_PATH", "config.yaml"), data_dir / "security.db", action_policy)
+    # --- end protection packs ---
     if runtime_enabled == "true":
         from interceptor.runtime_security import RuntimeSecurity
         from interceptor.approvals import ApprovalStore
@@ -209,7 +214,8 @@ def build_production_app(*, verifier_factory=JwtVerifier):
             ApprovalStore(data_dir / "security.db"),
             DelegationAuthority(delegation_secret, path=data_dir / "security.db"),
             OutcomeLedger(data_dir / "security.db"), attestor=attestor, provider=cfg.upstream_url,
-            receipt_verifier=receipt_verifier, call_graph=call_graph)
+            receipt_verifier=receipt_verifier, call_graph=call_graph,
+            workflow_approval_guard=protections.workflow if protections is not None else None)
     webhook_url = os.environ.get("WEBHOOK_URL")
     _alert_client = httpx.AsyncClient(verify=True, timeout=httpx.Timeout(5.0))
 
@@ -284,7 +290,9 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         inventory=inventory,
         workloads=workloads,
         project_trust=project_trust if hasattr(project_trust,'check') else None,
+        protections=protections,
     )
+    require_pinned(protections, deps.schema_lock.locks)  # protection pack tools must be approved
     # Approved flow exceptions are parsed strictly by load_policy; each must
     # also name tools that carry an approved schema pin (fail closed).
     for rule in cfg.flow_exceptions:

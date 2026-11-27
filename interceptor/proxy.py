@@ -113,6 +113,7 @@ class Deps:
     project_trust: Any = None
     revocation_coordinator: Any = None
     upstream_sessions: Any = None  # experimental; not constructed by production
+    protections: Any = None  # interceptor.protection_packs.Protections (opt-in packs)
 
 
 async def _read_capped_body(request: Request, max_bytes: int) -> bytes:
@@ -523,7 +524,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         # once enabled. Full arguments are never copied into audit detail.
         if deps.action_policy is not None:
             binding = deps.action_policy.bindings.get(tool_name, {})
-            if (binding.get("require_approval") or binding.get("require_delegation") or "sensitive_data" in binding or "transaction_policy" in binding or "ci_scope" in binding or 'engagement_scope' in binding) and deps.runtime_security is None:
+            if (binding.get("require_approval") or binding.get("require_delegation") or binding.get("require_workflow_approval") or "sensitive_data" in binding or "transaction_policy" in binding or "ci_scope" in binding or 'engagement_scope' in binding) and deps.runtime_security is None:
                 return fault(req_id, E_ACTION, "Required runtime security is unavailable.")
             decision = deps.action_policy.authorize(
                 principal.tenant_id, principal.agent_id, tool_name, arguments)
@@ -823,6 +824,19 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     "methods": [el["method"] for el in elements]})
             except Exception:
                 return JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; request not forwarded."), status_code=503)
+        # --- protection packs: pre-dispatch (workflow approval, raw-secret requests) ---
+        if deps.protections is not None and tool_calls:
+            from interceptor.protection_packs import ProtectionDenied
+            try:
+                deps.protections.before_dispatch(principal, tool_calls, request.headers,
+                    single=standard_mcp and not is_batch and len(elements) == 1,
+                    runtime_security=deps.runtime_security, audit_sink=deps.audit.append if deps.audit is not None else None)
+            except ProtectionDenied as exc:
+                record("deny_protection", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_ACTION, exc.reason)
+                return JSONResponse(fault(tool_calls[0].get("id"), E_ACTION, "Protection pack denied the call: " + exc.reason))
+            except Exception:
+                return JSONResponse(fault(None, E_UPSTREAM, "Protection pack storage unavailable; request not forwarded."), status_code=503)
+        # --- end protection packs: pre-dispatch ---
         runtime_intent = None
         gateway_attestation = None
         provider_receipts = []
@@ -948,6 +962,20 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     message), status_code=502)
             return JSONResponse(fault(None, E_UPSTREAM, "ANTI_GRAVITY_INTERCEPT: Upstream MCP server unreachable."))
 
+        # --- protection packs: response redaction, before provenance/taint/egress ---
+        if deps.protections is not None and tool_calls:
+            try:
+                rpc_resp = deps.protections.after_dispatch(tool_calls, rpc_resp)
+            except Exception:
+                if runtime_intent is not None:
+                    try:
+                        deps.runtime_security.after_dispatch(runtime_intent, failed=True)
+                    except Exception:
+                        logger.error("Runtime outcome storage failed after redaction failure")
+                record("deny_protection_output", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_UPSTREAM)
+                return JSONResponse(fault(parsed.get("id") if isinstance(parsed, dict) else None, E_UPSTREAM,
+                    "Tool output withheld: secret redaction failed. Execution may have occurred; do not retry automatically."), status_code=502)
+        # --- end protection packs: response redaction ---
         if output_observation is not None:
             try:
                 provenance = deps.output_provenance.finish(output_observation, tool_calls[0], rpc_resp)

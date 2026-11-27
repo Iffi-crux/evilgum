@@ -209,6 +209,16 @@ PEM_KEY_REGEX = re.compile(
     r"-----BEGIN [A-Z\s]+PRIVATE KEY-----[\s\S]+?-----END [A-Z\s]+PRIVATE KEY-----",
 )
 
+# Environment dumps in logs (`env`, crash reports): NAME=value where NAME is an
+# upper-case credential-looking variable.
+ENV_ASSIGNMENT_REGEX = re.compile(
+    r"\b([A-Z][A-Z0-9_]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIALS?)[A-Z0-9_]*=)([^\s\"']+)",
+)
+
+# A YAML manifest (kubectl -o yaml) that carries secret material.
+_YAML_MANIFEST_HINT = re.compile(r"^\s*kind:\s*\S+", re.MULTILINE)
+_YAML_SECRET_HINT = re.compile(r"^\s*(?:data|stringData|env):", re.MULTILINE)
+
 AUTH_HEADER_REGEX = re.compile(
     r"((?:authorization|proxy-authorization|x-api-key|x-auth-token):\s*)([^\r\n]+)",
     re.IGNORECASE,
@@ -378,6 +388,9 @@ class KubernetesSecretSanitizer:
         # 4. Scrub Authorization headers
         scrubbed = AUTH_HEADER_REGEX.sub(r"\1[REDACTED_AUTH_HEADER]", scrubbed)
 
+        # 4b. Scrub credential-named environment assignments (NAME=value)
+        scrubbed = ENV_ASSIGNMENT_REGEX.sub(r"\1[REDACTED_ENV_CREDENTIAL]", scrubbed)
+
         # 5. Scrub any known canary values if tracker provided
         if canary_tracker:
             for canary in canary_tracker.canaries.values():
@@ -420,10 +433,31 @@ class KubernetesSecretSanitizer:
                 except Exception:
                     pass
 
+            # A YAML manifest stream (kubectl get -o yaml) with secret material
+            if _YAML_MANIFEST_HINT.search(output) and _YAML_SECRET_HINT.search(output):
+                sanitized_yaml = self._sanitize_yaml(output, canary_tracker, redact_mode)
+                if sanitized_yaml is not None:
+                    return sanitized_yaml
+
             # Otherwise, treat as log or unstructured console text
             return self.sanitize_pod_logs(output, canary_tracker)
 
         return output
+
+
+    def _sanitize_yaml(self, text: str, canary_tracker: Optional[CanarySecretTracker],
+                       redact_mode: Optional[str]) -> Optional[str]:
+        try:
+            import yaml
+            documents = list(yaml.safe_load_all(text))
+        except Exception:
+            return None
+        if not documents or not all(isinstance(doc, dict) for doc in documents):
+            return None
+        sanitized = [self.sanitize_diagnostic_output(doc, canary_tracker, redact_mode) for doc in documents]
+        rendered = yaml.safe_dump_all(sanitized, sort_keys=False)
+        # Free-text fields inside the manifest are still log-scrubbed.
+        return self.sanitize_pod_logs(rendered, canary_tracker)
 
 
 # --- Diagnostic Guard ---
