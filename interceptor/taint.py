@@ -29,8 +29,10 @@ P = taint_max_join_tokens (4), a value's candidates are:
   C1  every token (maximal run of [A-Za-z0-9_-@./+=]), every non-empty part of
       a token split at "=", every object key (except a sink's declared
       top-level parameter names) and every whole string scalar, of length >= L;
-  C2  every concatenation of 2..P consecutive tokens, in document order and
-      across scalar boundaries, of length L..512;
+  C2  every concatenation of 2..P consecutive tokens, and of P+1..S
+      consecutive tokens that are each shorter than L (S =
+      taint_max_short_join_tokens, 16), in document order and across scalar
+      boundaries, of length L..512;
   C3  for every C1 unit, and every whole scalar with whitespace removed, that
       decodes as base64 (standard or URL-safe, padding optional), hex or
       percent-encoding to valid UTF-8 text different from the unit: C1 + C2 of
@@ -47,15 +49,16 @@ source reply of the session. Detected:
     nested layers) as a sink token, "=" part, key or whole value;
   * encoded text containing such a token anywhere (C3 tokenizes decoded text),
     e.g. base64 of a sentence or of a whole file;
-  * a source token split in the sink into <= P consecutive pieces, and a value
-    printed by the source as <= P consecutive tokens sent joined by the sink
-    (or copied as the same pieces), when the joined text is L..512 chars;
+  * a source token split in the sink into <= P consecutive pieces of any
+    length, or into <= S pieces that are each shorter than L, and a value
+    printed by the source as such pieces sent joined by the sink (or copied as
+    the same pieces), when the joined text is L..512 chars;
   * saturation: a reply over its byte-aware budget, or a session over its
     durable cap, records a marker and every later data-bearing sink is denied.
 
 Not detected: tokens shorter than L standing alone (and runs whose joins are
-all shorter than L); splits into more than P pieces or with unrelated tokens
-interleaved; reordering; partial copies that do not end on token or "="
+all shorter than L); splits into more than P pieces when any piece has L or
+more chars, into more than S pieces, or with unrelated tokens interleaved; reordering; partial copies that do not end on token or "="
 boundaries; case changes; other codecs (base32, compression, encryption);
 base64 of data shifted inside a larger encoded blob; re-encoding of binary
 (non-UTF-8) payloads; paraphrase.
@@ -63,7 +66,8 @@ base64 of data shifted inside a larger encoded blob; re-encoding of binary
 Winnowing (keeping only the minimum hash of each window) was evaluated and not
 used: it guarantees detection only of shared runs at least a window long, so a
 single copied secret token, the primary threat, could go unselected. The
-budget is kept small instead by (1) capping joins at P tokens, (2) decoding
+budget is kept small instead by (1) capping joins at P tokens (S for runs of
+short pieces, which are rare in ordinary text), (2) decoding
 encoded units on both sides instead of storing four encodings of every source
 token, and (3) deduplication. Ordinary text, code and JSON produce about
 0.2-0.5 fingerprints per byte, so the byte-aware per-reply budget
@@ -160,6 +164,7 @@ class TaintEngine:
         size = sum(len(x) for x in scalars) + sum(len(k) for k in keys)
         min_len = self.cfg.taint_min_token_len
         max_join = max(1, int(getattr(self.cfg, "taint_max_join_tokens", 4)))
+        max_short_join = int(getattr(self.cfg, "taint_max_short_join_tokens", 16))
         budget = self._fingerprint_budget(size)
         out: Set[str] = set()
 
@@ -190,7 +195,11 @@ class TaintEngine:
                             decodable.append(part)
             for start in range(len(tokens)):
                 joined = tokens[start]
-                for end in range(start + 1, min(len(tokens), start + max_join)):
+                short = len(joined) < min_len
+                for end in range(start + 1, min(len(tokens), start + max(max_join, max_short_join))):
+                    short = short and len(tokens[end]) < min_len
+                    if end - start + 1 > max_join and not short:
+                        break
                     joined += tokens[end]
                     if len(joined) > _MAX_JOIN_CHARS:
                         break

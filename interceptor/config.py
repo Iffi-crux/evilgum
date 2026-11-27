@@ -111,6 +111,7 @@ class PolicyConfig:
     taint_fingerprints_per_byte: float = 1.0   # byte-aware budget: max(taint_max_tokens, size * this), see taint.py
     taint_max_fingerprints: int = 400_000      # hard ceiling of any one value's budget (a ~1 MB reply saturates)
     taint_max_join_tokens: int = 4             # longest run of consecutive tokens joined into one fingerprint
+    taint_max_short_join_tokens: int = 16      # longer runs are joined only when every piece is shorter than taint_min_token_len
     taint_max_session_fingerprints: int = 1_000_000   # durable per-session cap; above it the session saturates
     taint_state_retention_seconds: int = 86_400       # durable taint of sessions idle this long may be pruned (>= max token lifetime)
     # Customer-approved value-flow exceptions (see flow_exceptions.py); value mode only.
@@ -242,12 +243,15 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
     cfg.taint_fingerprints_per_byte = float(os.environ.get("TAINT_FINGERPRINTS_PER_BYTE", cfg.taint_fingerprints_per_byte))
     cfg.taint_max_fingerprints = int(os.environ.get("TAINT_MAX_FINGERPRINTS", cfg.taint_max_fingerprints))
     cfg.taint_max_join_tokens = int(os.environ.get("TAINT_MAX_JOIN_TOKENS", cfg.taint_max_join_tokens))
+    cfg.taint_max_short_join_tokens = int(os.environ.get(
+        "TAINT_MAX_SHORT_JOIN_TOKENS", cfg.taint_max_short_join_tokens))
     cfg.taint_max_session_fingerprints = int(os.environ.get(
         "TAINT_MAX_SESSION_FINGERPRINTS", cfg.taint_max_session_fingerprints))
     cfg.taint_state_retention_seconds = int(os.environ.get(
         "TAINT_STATE_RETENTION_SECONDS", cfg.taint_state_retention_seconds))
     if (cfg.taint_max_tokens <= 0 or cfg.taint_fingerprints_per_byte < 0 or cfg.taint_max_fingerprints <= 0
-            or not 1 <= cfg.taint_max_join_tokens <= 16 or cfg.taint_max_session_fingerprints <= 0
+            or not 1 <= cfg.taint_max_join_tokens <= 16
+            or not 0 <= cfg.taint_max_short_join_tokens <= 32 or cfg.taint_max_session_fingerprints <= 0
             or cfg.taint_state_retention_seconds < 3600):
         raise ValueError("Invalid taint fingerprint or retention settings")
     cfg.dlp_egress_enabled = _bool_env("DLP_EGRESS_ENABLED", cfg.dlp_egress_enabled)

@@ -103,10 +103,10 @@ async def test_value_printed_in_four_groups_is_caught_when_sent_joined(engine):
 
 def test_join_guarantee_is_exactly_the_configured_piece_count(engine):
     fps = engine._fingerprints("acct-7f3c9e1b55d2")
-    pieces = ["ac", "ct", "-7f", "3c9", "e1b", "55d2"]
     assert engine._fingerprints(" ".join(["acct", "-7f3c", "9e1b", "55d2"])) & fps       # 4 pieces: caught
-    # More pieces than taint_max_join_tokens are documented as not detected.
-    assert not (engine._fingerprints(" ".join(pieces)) & fps)
+    assert engine._fingerprints("ac ct -7f 3c9 e1b 55d2") & fps        # 6 short pieces: caught
+    # More than taint_max_join_tokens pieces with one of >= 6 chars: documented gap.
+    assert not (engine._fingerprints("ac ct -7f3c9e1b 5 5 d2") & fps)
 
 
 @pytest.mark.asyncio

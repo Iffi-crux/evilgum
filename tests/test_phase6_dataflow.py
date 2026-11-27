@@ -18,5 +18,7 @@ def test_urlquoted_secret_is_tracked(): assert intersects('SECRET TOKEN 123',quo
 def test_chunked_secret_is_tracked(): assert intersects('SECRETTOKEN123',{'chunks':['SECRET','TOKEN123']})
 def test_unrelated_legitimate_value_is_allowed(): assert not intersects('SECRETTOKEN123',{'message':'public health ping'})
 def test_tracking_is_bounded():
-    e=engine(); e.cfg.taint_max_tokens=5; assert len(e._fingerprints(' '.join('tokenvalue'+str(i) for i in range(100))))==5
+    e=engine(); e.cfg.taint_max_tokens=5; e.cfg.taint_fingerprints_per_byte=0; e.cfg.taint_max_fingerprints=5
+    from interceptor.taint import _SATURATED
+    assert e._fingerprints(' '.join('tokenvalue'+str(i) for i in range(100)))=={_SATURATED}
 
