@@ -134,6 +134,55 @@ def create_runtime_admin(deps):
             raise HTTPException(503,'Approval recovery uncertain; inspect status before retrying')
         return reply(result)
 
+    def workflow_gate():
+        gate = getattr(getattr(deps, "protections", None), "workflow", None)
+        if gate is None or deps.audit is None:
+            raise HTTPException(503, "Workflow approval and audit must be enabled")
+        return gate
+
+    @router.post("/workflow-approvals")
+    async def issue_workflow_approval(request: Request):
+        # Called by the orchestrator's approval node (for example n8n) once a
+        # human approved this exact run step. The one-time grant binds tenant,
+        # workflow, run, node, tool, action, resources and argument digest.
+        from interceptor.workflow_approval import WorkflowApprovalError
+        gate = workflow_gate(); principal = request.state.principal
+        data = await body(request, ("workflow_id", "run_id", "node_id", "tool", "arguments"), ("ttl_seconds",))
+        workflow_id, run_id, node_id, tool = (text(data[name]) for name in ("workflow_id", "run_id", "node_id", "tool"))
+        if not isinstance(data["arguments"], dict):
+            raise HTTPException(400, "Arguments must be an object")
+        ttl = data.get("ttl_seconds", 300)
+        if type(ttl) is not int or not 1 <= ttl <= 3600:
+            raise HTTPException(400, "TTL must be an integer from 1 to 3600 seconds")
+        if not gate.required(tool):
+            raise HTTPException(400, "Tool does not require workflow approval")
+        try:
+            gate.coordinates(tool, data["arguments"])
+        except WorkflowApprovalError:
+            raise HTTPException(400, "Arguments do not address the tool's bound action and resources")
+        audit(principal, "operator_issue_workflow_approval", f"{tool}:{workflow_id}:{run_id}:{node_id}")
+        try:
+            result = gate.issue(tenant=principal.tenant_id, workflow_id=workflow_id, run_id=run_id,
+                node_id=node_id, tool=tool, arguments=data["arguments"], approver=principal.agent_id, ttl_seconds=ttl)
+        except ValueError:
+            raise HTTPException(400, "Invalid workflow approval request")
+        except Exception:
+            raise HTTPException(503, "Workflow approval storage unavailable")
+        return reply(result)
+
+    @router.get("/workflow-approvals/{grant_id}")
+    async def workflow_approval_status(grant_id: str, request: Request):
+        gate = workflow_gate(); principal = request.state.principal
+        text(grant_id)
+        audit(principal, "operator_read_workflow_approval", grant_id)
+        try:
+            result = gate.store.status(grant_id, principal.tenant_id)
+        except Exception:
+            raise HTTPException(503, "Workflow approval storage unavailable")
+        if result is None:
+            raise HTTPException(404, "Workflow approval not found")
+        return reply(result)
+
     @router.post("/containment")
     async def contain(request: Request):
         service = runtime(); principal = request.state.principal

@@ -21,6 +21,17 @@ class ActionPolicyError(ValueError):
     pass
 
 
+# Every key a tool binding may carry. Anything else is rejected at load time:
+# a misspelled guard (for example "require_workflow_aproval") must never be
+# silently ignored and leave a tool unprotected.
+ALLOWED_BINDING_KEYS = frozenset({
+    "action_path", "static_action", "resources",
+    "require_approval", "require_delegation", "require_workflow_approval",
+    "sensitive_data", "transaction_policy",
+    "ci_scope", "ci_delegation_max_ttl", "engagement_scope",
+})
+
+
 @dataclass(frozen=True)
 class ActionDecision:
     allowed: bool
@@ -82,6 +93,11 @@ class ActionPolicyEngine:
         for tool, binding in self.bindings.items():
             if not isinstance(tool, str) or not tool or not isinstance(binding, Mapping):
                 raise ActionPolicyError("invalid tool binding")
+            unknown = sorted(str(key) for key in binding if key not in ALLOWED_BINDING_KEYS)
+            if unknown:
+                raise ActionPolicyError(
+                    f"binding '{tool}' has unknown key(s) {', '.join(unknown)}; "
+                    f"allowed keys: {', '.join(sorted(ALLOWED_BINDING_KEYS))}")
             if "sensitive_data" in binding:
                 try:
                     validate_sensitive_policy(binding["sensitive_data"])
@@ -111,7 +127,7 @@ class ActionPolicyEngine:
                     if binding.get('resources')!={key:key for key in ENGAGEMENT_FIELDS}:
                         raise ValueError('Engagement resources must bind every target coordinate')
                 except ValueError as exc:raise ActionPolicyError(str(exc)) from exc
-            for flag in ("require_approval", "require_delegation"):
+            for flag in ("require_approval", "require_delegation", "require_workflow_approval"):
                 if type(binding.get(flag, False)) is not bool:
                     raise ActionPolicyError(f"{flag} must be a boolean")
             has_action = isinstance(binding.get("action_path"), str) or isinstance(binding.get("static_action"), str)
@@ -136,6 +152,18 @@ class ActionPolicyEngine:
             if not all(selector and all(isinstance(name, str) and name and isinstance(pattern, str) and pattern
                                         for name, pattern in selector.items()) for selector in selectors):
                 raise ActionPolicyError("resource selectors require non-empty string names and patterns")
+
+    def coordinates(self, tool: str, arguments: Any) -> tuple[str, dict[str, str]]:
+        """The action and named resources a bound tool call addresses.
+
+        Identical to what authorize() extracts, without evaluating any grant.
+        Raises ActionPolicyError when the tool is unbound or a field is missing.
+        """
+        binding = self.bindings.get(tool)
+        if not self.enabled or not isinstance(binding, Mapping) or not isinstance(arguments, Mapping):
+            raise ActionPolicyError("tool has no action-policy binding")
+        action = str(binding["static_action"]) if "static_action" in binding else _path(arguments, binding["action_path"])
+        return action, dict(sorted((name, _path(arguments, path)) for name, path in binding["resources"].items()))
 
     def authorize(self, tenant: str, agent: str, tool: str, arguments: Any) -> ActionDecision:
         if not self.enabled:

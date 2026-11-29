@@ -38,6 +38,9 @@ def effective_digest(cfg, deps):
     workloads = getattr(deps, 'workloads', None)
     if workloads is not None:
         effective['workload_policy'] = workloads.document
+    protections = getattr(deps, 'protections', None)
+    if protections is not None:
+        effective['protections'] = protections.document
     # Only the hash goes in the manifest/audit; config may contain credentials.
     return hashlib.sha256(canonical(effective)).hexdigest()
 
