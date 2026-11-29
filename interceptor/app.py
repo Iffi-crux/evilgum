@@ -376,6 +376,12 @@ def build_production_app(*, verifier_factory=JwtVerifier):
             await _alert_client.aclose()
             await deps.taint.close()
             await deps.rate_limiter.close()
+            # Flush and close the audit log (group commit) before releasing the lock.
+            try:
+                if deps.audit is not None and hasattr(deps.audit, "close"):
+                    deps.audit.close()
+            except Exception:
+                logger.exception("Audit log did not close cleanly")
             worker_lock.close()
 
     app = create_app(cfg, deps, lifespan=lifespan)

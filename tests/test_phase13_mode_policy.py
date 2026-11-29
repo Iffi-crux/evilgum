@@ -200,8 +200,8 @@ async def test_configuration_changed_during_request_cannot_forward(build,tmp_pat
         cfg_overrides={'env':'staging','audit_required':True})
     deps.mode_policy=activate(tmp_path,key,app.state.cfg,deps)
     original=deps.rate_limiter.consume
-    async def mutate(scope):
-        value=await original(scope)
+    async def mutate(scope,*args,**kwargs):
+        value=await original(scope,*args,**kwargs)
         app.state.cfg.dlp_egress_enabled=False
         return value
     deps.rate_limiter.consume=mutate

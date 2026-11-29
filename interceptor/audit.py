@@ -507,12 +507,28 @@ class AuditLog:
     def verify_chain(cls, path: str, checkpoint_key=None) -> Dict[str, Any]:
         """Verify every closed segment and the active file as one chain,
         including each checkpoint's digest of the segment it closes."""
+        segments = _segments(path)
+        # The whole chain must be present: segments numbered 1..n with no gap, and
+        # the oldest file starting at the genesis record. Without this, deleting the
+        # oldest segments leaves a chain that still verifies from a later checkpoint.
+        numbers = [int(_SEGMENT_RE.search(name).group(1)) for name in segments]
+        if numbers != list(range(1, len(numbers) + 1)):
+            return {"ok": False, "reason": "audit segments missing or out of order", "records": 0}
         contents = []
-        for name in _segments(path) + [path]:
+        for name in segments + [path]:
             if name == path and not os.path.exists(name):
                 continue
             with open(name, "r", encoding="utf-8", newline="") as f:
                 contents.append((name, f.readlines()))
+        if contents:
+            first = next((line for line in contents[0][1] if line.strip()), None)
+            try:
+                first_seq = json.loads(first)["seq"] if first is not None else 0
+            except (ValueError, KeyError, TypeError):
+                first_seq = None
+            if first_seq is not None and first_seq != 0:
+                return {"ok": False, "file": os.path.basename(contents[0][0]), "broken_at_line": 1,
+                        "reason": "audit history before this segment is missing", "records": 0}
         verifier = cls.__new__(cls)
         verifier.checkpoint_key = _load_key(checkpoint_key)
         return verifier._verify_files(contents)

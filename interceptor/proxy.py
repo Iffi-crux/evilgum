@@ -120,6 +120,17 @@ class Deps:
     protections: Any = None  # interceptor.protection_packs.Protections (opt-in packs)
 
 
+async def _audit_durable(audit, event) -> None:
+    """Durable audit append without blocking the event loop: returns once this
+    record is fsynced (group commit). Falls back to the synchronous durable
+    append for audit implementations without append_async."""
+    append_async = getattr(audit, "append_async", None)
+    if append_async is not None:
+        await append_async(event)
+    else:
+        audit.append(event)
+
+
 async def _read_capped_body(request: Request, max_bytes: int) -> bytes:
     size, chunks = 0, []
     async for chunk in request.stream():
@@ -703,7 +714,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         # In OFF (incident passthrough) the limiter is skipped entirely.
         if not OFF:
             try:
-                rl_ok = await deps.rate_limiter.consume(session_id)
+                rl_ok = await deps.rate_limiter.consume(session_id, agent=principal.agent_id)
             except Exception as exc:
                 logger.error("rate-limit backend down, failing closed: %s", exc)
                 d = blocks(fault(None, E_RATE, "ANTI_GRAVITY_INTERCEPT: Limiter unavailable — denied (fail-closed)."))
@@ -905,7 +916,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         return JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; request not forwarded."), status_code=503)
                     continue
                 try:
-                    deps.audit.append(entry)
+                    await _audit_durable(deps.audit, entry)
                 except Exception:
                     logger.error("audit append failed")
                     return JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; request not forwarded."), status_code=503)
@@ -915,7 +926,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             try:
                 if deps.audit is None:
                     raise RuntimeError("Audit store missing")
-                deps.audit.append({"outcome": "forward_intent", "tenant": principal.tenant_id,
+                await _audit_durable(deps.audit, {"outcome": "forward_intent", "tenant": principal.tenant_id,
                     "agent": principal.agent_id, "session": principal.session_id,
                     "methods": [el["method"] for el in elements]})
             except Exception:

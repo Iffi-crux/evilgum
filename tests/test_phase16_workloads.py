@@ -91,9 +91,12 @@ async def test_four_role_matrix_and_inventory_denials(build,tmp_path):
     'long_lifetime','expired','forged','header_only','wrong_resource','policy_deny','role_claim_spoof'])
 async def test_identity_and_grant_attacks_fail_before_provider(build,tmp_path,case):
     app,deps,up,priv=setup(build,tmp_path)
+    # iat and exp come from the same instant: a lifetime of exactly 901 s, so a
+    # second boundary crossed under load cannot turn it into an allowed 900 s.
+    now=int(time.time())
     changes={'wrong_workload':{'eg_workload':'code-job'},'wrong_epoch':{'eg_workload_epoch':2},
         'unknown_subject':{'sub':'unknown'},'other_tenant':{'tenant':'other'},
-        'long_lifetime':{'exp':int(time.time())+901},'expired':{'exp':int(time.time())-1},
+        'long_lifetime':{'iat':now,'exp':now+901},'expired':{'exp':now-1},
         'role_claim_spoof':{'roles':['code','admin'],'role':'code'}}.get(case,{})
     h=headers(priv,**changes)
     if case in {'missing_claims','header_only'}:
