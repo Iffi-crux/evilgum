@@ -76,7 +76,9 @@ def test_incomplete_inspection_never_returns_clean_or_forwards_response(kind):
         for _ in range(40): payload=[payload]
     if kind=='cycle':
         payload=[]; payload.append(payload)
-    waf=SemanticWaf(dlp_enabled=False)
+    # Limits are configurable (defaults: 256 KiB, 65,536 nodes, 16,384 decode
+    # candidates); whatever they are, exceeding one never yields a clean verdict.
+    waf=SemanticWaf(dlp_enabled=False,inspect_max_bytes=10_000,max_nodes=4096,max_decode_candidates=64)
     assert waf.prompt_detector.inspect(payload).status=='uninspected'
     assert 'uninspected' in waf.inspect_ingress(payload)
     assert waf.scan_egress({'id':1,'result':payload})['error']['code']==-32006
@@ -131,9 +133,11 @@ async def test_benign_forwarded_arguments_remain_byte_equivalent(build):
 
 @pytest.mark.asyncio
 async def test_oversized_response_is_withheld_on_real_gateway_path(build):
-    up=RecordedUpstream('x'*21000)
+    # Above the 256 KiB default inspection window (20 KB replies now pass).
+    up=RecordedUpstream('x'*300_000)
     app,_,_,priv=build(roles={'agent-1':['read_file']},upstream=up)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://gateway.test') as client:
         result=await client.post('/mcp',headers=auth_headers(priv),json=modern_request('tools/call',name='read_file',arguments={}))
     await up.aclose()
     assert result.json()['error']['code']==-32006 and 'x'*100 not in result.text
+    assert '262144-byte inspection limit' in result.json()['error']['message']

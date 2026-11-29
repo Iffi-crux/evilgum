@@ -21,7 +21,7 @@
     "detector/learned_candidate.py": "5bbbde8bcf7c70679923086449d1cdce580245922aee82a3f167ab31705758a7",
     "detector/learned_evaluation.py": "9ad29b3b63d489924a8c334464fe3fe2ecaef9e70436f10c866a3a85ba35c2eb",
     "detector/evaluation.py": "69a2ea193ac7e00e0381e0b830f8133252685c2439c0c8677b3d8537a6c25806",
-    "detector/prompt_injection.py": "6c337e177fa74e81560358b296e112ee8a830d32a9db1d4871b047be6d628a8f",
+    "detector/prompt_injection.py": "c3dafea3ee674dc312bd2fbb4964ac18255cc94dfaa14384fc00164f17ebee84",
     "scripts/freeze_learned_candidate.py": "94be69b366541b0b8adeb05c2fdf222fdf0ed1c70976902923edff8469e24a26",
     "tests/fixtures/phase10_model_manifest.json": "5132a021fbf36d609c2dbf1ac117ad2ff1633346cefefa8277faa2b730f5816a",
     "docs/PHASE10_LEARNED_CANDIDATE_PLAN.md": "6ec07b6301b55f6454a87704d03466466f0b67f9e953470c5f42d614f6e7c801"

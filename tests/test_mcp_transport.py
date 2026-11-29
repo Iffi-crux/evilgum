@@ -105,10 +105,16 @@ async def test_official_sdk_discovery_calls_denials_and_reconnect(build, json_re
                                 assert init.capabilities.resources is None
                                 assert init.capabilities.prompts is None
                                 assert get_sid() is None
-                                if attempt == 0:
+                                if attempt == 0 and stateful:
+                                    # Session-bound upstreams are observed only via tools/list.
                                     with pytest.raises(McpError) as unverified:
                                         await session.call_tool("calculate_math", {"a": 2, "b": 3})
                                     assert unverified.value.error.code == -32002
+                                elif attempt == 0:
+                                    # Stateless upstream: the first call re-observes the
+                                    # pinned definitions upstream, then proceeds.
+                                    first = await session.call_tool("calculate_math", {"a": 2, "b": 3})
+                                    assert not first.isError and first.content[0].text == "5"
                                 listing = await session.list_tools()
                                 assert {t.name for t in listing.tools} == {"calculate_math", "read_file", "http_post"}
                                 result = await session.call_tool("calculate_math", {"a": 2, "b": 3})
@@ -121,7 +127,8 @@ async def test_official_sdk_discovery_calls_denials_and_reconnect(build, json_re
                                 with pytest.raises(McpError) as tainted:
                                     await session.call_tool("http_post", {"value": "synthetic-source-data"})
                                 assert tainted.value.error.code == -32001
-                assert executed == ["calculate_math", "read_file", "calculate_math", "read_file"]
+                assert executed == ([] if stateful else ["calculate_math"]) + [
+                    "calculate_math", "read_file", "calculate_math", "read_file"]
                 assert all("authorization" not in r.headers for r in requests)
                 assert all(r.headers["mcp-protocol-version"] == VERSION for r in requests)
                 assert any(b"notifications/initialized" in r.content for r in requests)

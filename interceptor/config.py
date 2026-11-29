@@ -99,7 +99,14 @@ class PolicyConfig:
 
     # --- limits ---
     max_body_bytes: int = 1_048_576            # 1 MB, enforced on bytes READ
-    waf_inspect_bytes: int = 10_000
+    # Signature inspection of tool arguments and replies (bytes of text,
+    # independent of the DLP window). Over a limit, content is refused with the
+    # specific limit named; it is never passed uninspected.
+    waf_inspect_bytes: int = 262_144
+    waf_max_nodes: int = 65_536
+    waf_max_decode_candidates: int = 16_384
+    waf_time_budget_seconds: float = 2.0
+    waf_inspection_workers: int = 4
     reject_batch_on_any_denial: bool = True
 
     # --- taint ---
@@ -119,7 +126,7 @@ class PolicyConfig:
 
     # --- DLP (AG-14) ---
     dlp_egress_enabled: bool = True
-    dlp_max_bytes: int = 20_000                # skip heavy NER above this response size
+    dlp_max_bytes: int = 262_144               # NER window; above it fail-closed DLP withholds
 
     # --- protocol (AG-19) ---
     method_allowlist_enforce: bool = True
@@ -255,6 +262,16 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
             or cfg.taint_state_retention_seconds < 3600):
         raise ValueError("Invalid taint fingerprint or retention settings")
     cfg.dlp_egress_enabled = _bool_env("DLP_EGRESS_ENABLED", cfg.dlp_egress_enabled)
+    cfg.dlp_max_bytes = int(os.environ.get("DLP_MAX_BYTES", cfg.dlp_max_bytes))
+    cfg.waf_inspect_bytes = int(os.environ.get("WAF_INSPECT_BYTES", cfg.waf_inspect_bytes))
+    cfg.waf_max_nodes = int(os.environ.get("WAF_MAX_NODES", cfg.waf_max_nodes))
+    cfg.waf_max_decode_candidates = int(os.environ.get("WAF_MAX_DECODE_CANDIDATES", cfg.waf_max_decode_candidates))
+    cfg.waf_time_budget_seconds = float(os.environ.get("WAF_TIME_BUDGET_SECONDS", cfg.waf_time_budget_seconds))
+    cfg.waf_inspection_workers = int(os.environ.get("WAF_INSPECTION_WORKERS", cfg.waf_inspection_workers))
+    if (cfg.dlp_max_bytes <= 0 or not 1 <= cfg.waf_inspect_bytes <= 16 * 1024 * 1024
+            or cfg.waf_max_nodes <= 0 or cfg.waf_max_decode_candidates < 0
+            or not 0 < cfg.waf_time_budget_seconds <= 60 or not 1 <= cfg.waf_inspection_workers <= 64):
+        raise ValueError("Invalid DLP/WAF inspection limits")
     cfg.method_allowlist_enforce = _bool_env("METHOD_ALLOWLIST_ENFORCE", cfg.method_allowlist_enforce)
     cfg.mcp_allowed_origins = {origin.strip() for origin in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",") if origin.strip()}
     cfg.mcp_max_response_bytes = int(os.environ.get("MCP_MAX_RESPONSE_BYTES", cfg.mcp_max_response_bytes))

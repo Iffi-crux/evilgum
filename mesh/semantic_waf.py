@@ -18,12 +18,19 @@ V5 failures this fixes:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import bisect
 import json
+import logging
 import re
+import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional, Protocol
-from detector.prompt_injection import PromptInjectionDetector
+from detector.prompt_injection import (
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_DECODE_CANDIDATES, DEFAULT_MAX_NODES, DEFAULT_TIME_BUDGET_SECONDS,
+    InspectionLimit, PromptInjectionDetector)
 
 
 # ----------------------------------------------------------------------------
@@ -115,8 +122,13 @@ class PiiSpan:
 
 
 class PresidioAnalyzer:
-    """Lazy Presidio wrapper. Loaded once per process, not per request."""
+    """Lazy Presidio wrapper. Loaded once per process, not per request.
+
+    find() runs on an inspection worker thread (see SemanticWaf.scan_egress_async).
+    Engine construction and analysis are serialized: spaCy pipelines are not
+    documented as safe for concurrent calls, and the GIL leaves little to gain."""
     _engine = None
+    _lock = threading.Lock()
 
     def __init__(self, entities=("CREDIT_CARD", "US_SSN", "PHONE_NUMBER")):
         self.entities = list(entities)
@@ -131,8 +143,17 @@ class PresidioAnalyzer:
         return PresidioAnalyzer._engine
 
     def find(self, text: str) -> list[PiiSpan]:
-        res = self._get().analyze(text=text, entities=self.entities, language="en")
+        with PresidioAnalyzer._lock:
+            res = self._get().analyze(text=text, entities=self.entities, language="en")
         return [PiiSpan(r.entity_type, r.start, r.end) for r in res]
+
+
+DEFAULT_DLP_MAX_BYTES = 262_144
+DEFAULT_INSPECTION_WORKERS = 4
+
+
+class _Withheld(Exception):
+    """Inspection refused the response; the message is safe to return."""
 
 
 class SemanticWaf:
@@ -176,20 +197,61 @@ class SemanticWaf:
         re.compile(r"(?i)\bdisregard (the )?(above|system) (prompt|instructions)\b"),
     ]
 
-    def __init__(self, analyzer: Optional[PiiAnalyzer] = None, max_bytes: int = 10_000,
-                 dlp_enabled: bool = True, fail_closed: bool = False):
+    def __init__(self, analyzer: Optional[PiiAnalyzer] = None, max_bytes: int = DEFAULT_DLP_MAX_BYTES,
+                 dlp_enabled: bool = True, fail_closed: bool = False, *,
+                 inspect_max_bytes: int = DEFAULT_MAX_BYTES,
+                 max_nodes: int = DEFAULT_MAX_NODES,
+                 max_decode_candidates: int = DEFAULT_MAX_DECODE_CANDIDATES,
+                 inspect_time_budget: Optional[float] = DEFAULT_TIME_BUDGET_SECONDS,
+                 workers: int = DEFAULT_INSPECTION_WORKERS):
+        # max_bytes bounds the (expensive) NER/DLP pass; inspect_max_bytes
+        # bounds signature inspection. They are independent: a reply larger
+        # than the DLP window is still fully signature-inspected.
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("invalid DLP inspection limit")
+        if type(workers) is not int or not 1 <= workers <= 64:
+            raise ValueError("invalid inspection worker count")
         self.analyzer = analyzer
         self.max_bytes = max_bytes
         self.dlp_enabled = dlp_enabled
         self.fail_closed = fail_closed
-        self.prompt_detector = PromptInjectionDetector(max_bytes=min(max_bytes,200_000))
+        self.prompt_detector = PromptInjectionDetector(
+            max_bytes=inspect_max_bytes, max_nodes=max_nodes,
+            max_decode_candidates=max_decode_candidates, time_budget=inspect_time_budget)
+        self.workers = workers
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._executor_lock = threading.Lock()
+
+    # ---- off-loop execution ------------------------------------------------
+    def _pool(self) -> ThreadPoolExecutor:
+        # A dedicated, bounded pool: CPU-heavy inspection (regex decode views,
+        # Presidio/spaCy NER) never runs on the event loop and never starves the
+        # default executor used for other blocking work.
+        if self._executor is None:
+            with self._executor_lock:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(max_workers=self.workers,
+                                                        thread_name_prefix="evilgum-inspect")
+        return self._executor
+
+    async def _offload(self, fn, *args):
+        return await asyncio.get_running_loop().run_in_executor(self._pool(), fn, *args)
+
+    async def inspect_ingress_async(self, arguments: Any) -> Optional[str]:
+        return await self._offload(self.inspect_ingress, arguments)
+
+    async def scan_egress_async(self, response: dict) -> dict:
+        return await self._offload(self.scan_egress, response)
 
     # ---- INGRESS (agent -> tool): detection only, no mutation ----
     def inspect_ingress(self, arguments: Any) -> Optional[str]:
         verdict = self.prompt_detector.inspect(arguments)
         if verdict.status != 'no_match':
-            return f"WAF block: prompt_{verdict.status}:{verdict.reason}"
-        view = RecursiveDecoder.detection_view(arguments)
+            detail = f" ({verdict.detail})" if verdict.detail else ""
+            return f"WAF block: prompt_{verdict.status}:{verdict.reason}{detail}"
+        # The detector has already bounded the payload, so this budget is
+        # never the reason a tail goes unscanned.
+        view = RecursiveDecoder.detection_view(arguments, [self.prompt_detector.max_bytes + 1])
         for pat in self.MALICIOUS:
             if pat.search(view):
                 return f"WAF block: matches '{pat.pattern}'"
@@ -197,71 +259,154 @@ class SemanticWaf:
 
     # ---- EGRESS (tool -> agent): redact, don't destroy ----
     def scan_egress(self, response: dict) -> dict:
+        """One structural walk of the result: every string and object key is
+        signature-inspected exactly once (with shared byte/node/time budgets),
+        strings that match are redacted, and the text the DLP analyzer needs is
+        collected in the same walk for a single NER call. Content that cannot
+        be fully inspected is withheld with the specific limit, never passed."""
         if "result" not in response:
             return response
+        rid = response.get("id")
+
         def withheld(reason):
-            return {"jsonrpc":"2.0","id":response.get("id"),"error":{
-                "code":-32006,"message":f"Response withheld: {reason}."}}
-        verdict=self.prompt_detector.inspect(response['result'])
-        if verdict.status=='uninspected':
-            return withheld('prompt inspection incomplete')
-        def unsafe_key(value):
-            if isinstance(value,dict):
-                return any(self.prompt_detector.inspect(key).status!='no_match' or unsafe_key(child)
-                           for key,child in value.items())
-            if isinstance(value,list): return any(unsafe_key(child) for child in value)
-            return False
-        if unsafe_key(response['result']):
-            return withheld('prompt inspection refused response structure')
-        try:
-            text = json.dumps(response["result"])
-        except (TypeError, ValueError):
-            return response
+            return {"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32006, "message": f"Response withheld: {reason}."}}
 
-        redacted = text
-        if self.fail_closed and self.dlp_enabled and (self.analyzer is None or len(text.encode("utf-8")) > self.max_bytes):
-            return {"jsonrpc": "2.0", "id": response.get("id"), "error": {
-                "code": -32006, "message": "Response withheld: DLP unavailable or inspection limit exceeded."}}
-        # 1) High-confidence injection markers: redact the match, keep the rest.
-        for pat in self.INJECTION_MARKERS:
-            redacted = pat.sub("[REDACTED:INJECTION]", redacted)
-        # 2) PII in the RESPONSE (the real exfil path): redact spans.
-        #    AG-14: bounded by size, gated by config, and crash-safe — an analyzer
-        #    failure must never take down the request/worker.
-        if self.dlp_enabled and self.analyzer is not None and len(redacted) <= self.max_bytes:
-            try:
-                spans = sorted(self.analyzer.find(redacted), key=lambda s: s.start, reverse=True)
-                for sp in spans:
-                    redacted = redacted[: sp.start] + f"[REDACTED:{sp.entity_type}]" + redacted[sp.end:]
-            except Exception:
-                if self.fail_closed:
-                    return {"jsonrpc": "2.0", "id": response.get("id"), "error": {
-                        "code": -32006, "message": "Response withheld: DLP inspection failed."}}
-                import logging
-                logging.getLogger("gateway.waf").exception("DLP analyzer failed; passing response through un-redacted-by-NER")
+        detector = self.prompt_detector
+        session = detector.session()
+        segments: list = []      # (kind, holder, slot, text) in document order
 
-        if redacted != text:
-            try:
-                response["result"] = json.loads(redacted)
-            except (TypeError, ValueError):
-                response["result"] = {"redacted": True, "content": redacted}
-        # Existing literal marker redactions retain their compatible shape.
-        # New or encoded matches quarantine the complete affected string rather
-        # than forwarding its decoded instructions. Scanning never makes a
-        # no-match result trusted; the gateway retains source taint separately.
-        def scrub(value):
-            if isinstance(value,str):
-                result=self.prompt_detector.inspect(value)
-                if result.status=='uninspected': raise ValueError('inspection incomplete')
-                return '[REDACTED:INJECTION]' if result.status=='match' else value
-            if isinstance(value,list): return [scrub(child) for child in value]
-            if isinstance(value,dict):
-                if any(self.prompt_detector.inspect(key).status!='no_match' for key in value):
-                    raise ValueError('unsafe response key')
-                return {key:scrub(child) for key,child in value.items()}
-            return value
+        def neutralize(text: str) -> str:
+            # Literal high-confidence markers keep their compatible partial
+            # redaction; anything still matching (encoded, paraphrased) is
+            # quarantined as a whole string rather than forwarded decoded.
+            redacted = text
+            for pat in self.INJECTION_MARKERS:
+                redacted = pat.sub("[REDACTED:INJECTION]", redacted)
+            if redacted != text and session.scan(redacted) is None:
+                return redacted
+            return "[REDACTED:INJECTION]"
+
+        def leaf(holder, slot, value, depth):
+            session.node(depth)
+            if isinstance(value, str):
+                session.account(value)
+                if session.scan(value) is not None:
+                    value = neutralize(value)
+                holder[slot] = value
+                segments.append(("v", holder, slot, value))
+            elif isinstance(value, dict):
+                out: dict = {}
+                holder[slot] = out
+                for key, child in value.items():
+                    session.node(depth + 1)
+                    if not isinstance(key, str):
+                        raise InspectionLimit("unsupported_value")
+                    session.account(key)
+                    if session.scan(key) is not None:
+                        raise _Withheld("prompt inspection refused response structure")
+                    segments.append(("k", out, key, key))
+                    leaf(out, key, child, depth + 1)
+            elif isinstance(value, (list, tuple)):
+                out_list: list = [None] * len(value)
+                holder[slot] = out_list
+                for i, child in enumerate(value):
+                    leaf(out_list, i, child, depth + 1)
+            elif value is None or isinstance(value, bool):
+                holder[slot] = value
+            elif isinstance(value, (int, float)):
+                holder[slot] = value
+                segments.append(("n", holder, slot, json.dumps(value)))
+            else:
+                raise InspectionLimit("unsupported_value")
+
+        box: list = [None]
         try:
-            response['result']=scrub(response['result'])
-        except ValueError:
-            return withheld('prompt inspection refused response structure')
+            leaf(box, 0, response["result"], 0)
+        except InspectionLimit as exc:
+            return withheld(f"prompt inspection incomplete: {detector.describe(str(exc))}")
+        except _Withheld as exc:
+            return withheld(str(exc))
+        except (RecursionError, ValueError, TypeError):
+            return withheld("prompt inspection refused response structure")
+
+        if self.dlp_enabled:
+            try:
+                self._redact_pii(segments)
+            except _Withheld as exc:
+                return withheld(str(exc))
+        response["result"] = box[0]
         return response
+
+    def _redact_pii(self, segments: list) -> None:
+        """PII in the RESPONSE (the real exfil path): redact spans in place.
+        AG-14: bounded by size and crash-safe — an analyzer failure never takes
+        down the request/worker, and fails closed when configured to."""
+        if self.analyzer is None:
+            if self.fail_closed:
+                raise _Withheld("DLP unavailable")
+            return
+        if not segments:
+            return
+        text = "\n".join(seg[3] for seg in segments)
+        size = len(text.encode("utf-8", errors="surrogatepass"))
+        if size > self.max_bytes:
+            if self.fail_closed:
+                raise _Withheld(f"DLP inspection limit exceeded ({size} bytes > {self.max_bytes}-byte DLP limit)")
+            logging.getLogger("gateway.waf").warning(
+                "DLP skipped: %d bytes exceeds the %d-byte DLP limit", size, self.max_bytes)
+            return
+        try:
+            spans = list(self.analyzer.find(text))
+        except Exception:
+            if self.fail_closed:
+                raise _Withheld("DLP inspection failed")
+            logging.getLogger("gateway.waf").exception("DLP analyzer failed; passing response through un-redacted-by-NER")
+            return
+        if not spans:
+            return
+        # Map document offsets back to the segment each span covers.
+        starts, pos = [], 0
+        for seg in segments:
+            starts.append(pos)
+            pos += len(seg[3]) + 1
+        hits: dict = {}
+        for sp in spans:
+            first = max(bisect.bisect_right(starts, sp.start) - 1, 0)
+            for i in range(first, len(segments)):
+                seg_start = starts[i]
+                if seg_start >= sp.end:
+                    break
+                lo = max(sp.start, seg_start) - seg_start
+                hi = min(sp.end, seg_start + len(segments[i][3])) - seg_start
+                if hi > lo:
+                    hits.setdefault(i, []).append((lo, hi, sp.entity_type))
+        renames: dict = {}
+        for i, found in hits.items():
+            kind, holder, slot, text_value = segments[i]
+            redacted = _apply_spans(text_value, found)
+            if kind == "k":
+                renames.setdefault(id(holder), (holder, {}))[1][slot] = redacted
+            else:
+                holder[slot] = redacted
+        for holder, mapping in renames.values():
+            items = list(holder.items())
+            holder.clear()
+            for key, value in items:
+                new_key = mapping.get(key, key)
+                if new_key in holder:
+                    raise _Withheld("DLP redaction collided response keys")
+                holder[new_key] = value
+
+
+def _apply_spans(text: str, spans: list) -> str:
+    """Replace each (merged) span with its entity marker, right to left."""
+    merged: list = []
+    for lo, hi, kind in sorted(spans):
+        if merged and lo < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi, kind])
+    for lo, hi, kind in reversed(merged):
+        text = text[:lo] + f"[REDACTED:{kind}]" + text[hi:]
+    return text

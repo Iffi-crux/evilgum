@@ -258,13 +258,21 @@ def test_ag07_schema_drift_blocked(build):
 
 
 def test_ag07_unpinned_tool_blocked_when_enforcing(build):
+    # An unpinned tool is hidden from the listing and never callable; it is not
+    # drift, so it neither denies the listing nor raises a rug-pull alert.
     tool = {"name": "surprise", "description": "new", "inputSchema": {}}
     up = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [tool]}})
-    app, deps, up, priv = build(roles={"agent-1": ["*"]}, upstream=up, schema_locks={}, enforce_lock=True)
+    alerts = []
+    async def alert(kind, details): alerts.append(kind)
+    app, deps, up, priv = build(roles={"agent-1": ["*"]}, upstream=up, schema_locks={}, enforce_lock=True,
+                                alert_hook=alert)
     tok = make_token(priv, sub="agent-1")
     with TestClient(app) as c:
         r = call(c, tok, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert r.json()["error"]["code"] == -32002
+        assert r.json()["result"]["tools"] == []
+        r = call(c, tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "surprise", "arguments": {}}})
+        assert r.json()["error"]["code"] == -32002
+    assert alerts == [] and "surprise" not in deps.schema_lock.quarantined
 
 
 def test_ag07_learning_mode_pins_first_seen(build):
