@@ -684,7 +684,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 deps.audit.append({'outcome': 'inventory_response', 'tenant': principal.tenant_id,
                     'inventory_seq': request.state.inventory_event[1], 'failed': bool(failed),
                     'dispatched': request.state.inventory_dispatched})
-                deps.inventory.complete(request.state.inventory_event,
+                # Synced SQLite writes run off the event loop (other requests keep flowing).
+                await asyncio.to_thread(deps.inventory.complete, request.state.inventory_event,
                     dispatched=request.state.inventory_dispatched, failed=bool(failed))
             except Exception:
                 return JSONResponse(fault(None, E_UPSTREAM,
@@ -799,7 +800,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         tool, _params(element).get('arguments', {}))
                     if decision.allowed:
                         action, version = decision.action, deps.action_policy.version
-                event = deps.inventory.begin(principal, method=element['method'], tool=tool,
+                event = await asyncio.to_thread(deps.inventory.begin, principal, method=element['method'], tool=tool,
                     action=action, policy_version=version, provider='gateway-safe-fetch'
                     if deps.safe_fetch is not None and deps.safe_fetch.handles(tool or '') else cfg.upstream_url,
                     mode=cfg.enforcement_mode)
@@ -995,7 +996,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             try:
                 deps.audit.append({'outcome': 'inventory_dispatch', 'tenant': principal.tenant_id,
                     'inventory_seq': request.state.inventory_event[1]})
-                deps.inventory.dispatch(request.state.inventory_event)
+                await asyncio.to_thread(deps.inventory.dispatch, request.state.inventory_event)
                 request.state.inventory_dispatched = True
             except Exception:
                 return JSONResponse(fault(None, E_UPSTREAM, 'Inventory unavailable; request not forwarded.'), status_code=503)
