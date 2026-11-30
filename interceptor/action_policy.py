@@ -50,6 +50,10 @@ class ActionDecision:
 
 
 def _path(value: Mapping[str, Any], dotted: str) -> Any:
+    # "=literal" names a fixed coordinate instead of an argument field, so a tool
+    # whose arguments carry no meaningful resource can still be bound exactly.
+    if dotted.startswith("="):
+        return dotted[1:]
     current: Any = value
     for segment in dotted.split("."):
         if not segment or not isinstance(current, Mapping) or segment not in current:
@@ -136,6 +140,8 @@ class ActionPolicyEngine:
                 raise ActionPolicyError(f"binding '{tool}' requires an action and named resources")
             if not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in resources.items()):
                 raise ActionPolicyError(f"binding '{tool}' has invalid resource paths")
+            if any(v.startswith("=") and not 2 <= len(v) <= 129 for v in resources.values()):
+                raise ActionPolicyError(f"binding '{tool}' has an empty or too long literal resource")
         for rule in self.rules:
             if not isinstance(rule, Mapping) or rule.get("effect") not in {"allow", "deny"}:
                 raise ActionPolicyError("each rule requires effect allow or deny")
@@ -152,6 +158,23 @@ class ActionPolicyEngine:
             if not all(selector and all(isinstance(name, str) and name and isinstance(pattern, str) and pattern
                                         for name, pattern in selector.items()) for selector in selectors):
                 raise ActionPolicyError("resource selectors require non-empty string names and patterns")
+
+    def document(self) -> dict[str, Any]:
+        """The current policy as a plain document (what replace() accepts)."""
+        return json.loads(json.dumps({"enabled": self.enabled, "version": self.version,
+                                      "bindings": self.bindings, "rules": self.rules}))
+
+    def replace(self, document: Mapping[str, Any]) -> None:
+        """Swap in a validated policy, in place.
+
+        The proxy, runtime security and workflow gate share this object, so they
+        all see the new policy at once. Validation happens on a fresh engine
+        first; an invalid document raises and leaves the current policy intact.
+        """
+        fresh = ActionPolicyEngine(json.loads(json.dumps(document)))
+        # One dict update: readers see the old or the new policy, never a mix.
+        self.__dict__.update({"enabled": fresh.enabled, "version": fresh.version,
+                              "bindings": fresh.bindings, "rules": fresh.rules})
 
     def coordinates(self, tool: str, arguments: Any) -> tuple[str, dict[str, str]]:
         """The action and named resources a bound tool call addresses.

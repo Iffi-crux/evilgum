@@ -79,6 +79,94 @@ def create_runtime_admin(deps):
             raise HTTPException(503, "Reconciliation uncertain; retry receipt only, not the action")
         return reply({"status": status, "intent_id": intent_id})
 
+
+    # --- live action policy (hosted portal rules) ---
+    import asyncio as _asyncio
+    import hashlib as _hashlib
+    import os as _os
+    from pathlib import Path as _Path
+    policy_lock = _asyncio.Lock()
+    GUARDS = ("require_approval", "require_delegation", "sensitive_data", "transaction_policy", "ci_scope",
+              "ci_delegation_max_ttl", "engagement_scope")
+
+    def mutable_policy():
+        policy = deps.action_policy
+        signed = any(_os.environ.get(name) for name in ("ACTION_POLICY_MANIFEST_PATH", "ACTION_POLICY_SIGNATURE_PATH",
+                                                         "ACTION_POLICY_TRUST_FILE"))
+        if (policy is None or _os.environ.get("ACTION_POLICY_MUTABLE") != "true" or not _os.environ.get("ACTION_POLICY_PATH")
+                or signed or _os.environ.get("ACTION_POLICY_SIGNATURE_REQUIRED") == "true"):
+            raise HTTPException(409, "Action policy is not editable on this gateway")
+        if deps.audit is None:
+            raise HTTPException(503, "Audit must be enabled")
+        return policy
+
+    def digest(document):
+        return _hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    @router.get("/action-policy")
+    async def read_action_policy(request: Request):
+        principal = request.state.principal
+        document = mutable_policy().document()
+        if any(rule.get("tenant") != principal.tenant_id for rule in document["rules"]):
+            raise HTTPException(403, "Policy covers another tenant")
+        return reply({"policy": document, "sha256": digest(document)})
+
+    @router.put("/action-policy")
+    async def replace_action_policy(request: Request):
+        # Replaces the whole policy for this tenant. Validated completely before
+        # anything is written; audited before the change; written atomically,
+        # then swapped in place so every component sees it on the next call.
+        from interceptor.action_policy import ActionPolicyEngine, ActionPolicyError
+        principal = request.state.principal
+        policy = mutable_policy()
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 262144:
+                raise HTTPException(413, "Policy too large")
+        try:
+            document = json.loads(raw)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "Policy must be JSON")
+        if not isinstance(document, dict) or set(document) - {"enabled", "version", "bindings", "rules"}:
+            raise HTTPException(400, "Policy fields must be enabled, version, bindings and rules")
+        if document.get("enabled") is not True:
+            raise HTTPException(400, "The policy must stay enabled")
+        try:
+            candidate = ActionPolicyEngine(document)
+        except (ActionPolicyError, TypeError, AttributeError) as exc:
+            raise HTTPException(400, "Invalid policy: " + str(exc)[:200])
+        if any(rule["tenant"] != principal.tenant_id for rule in candidate.rules):
+            raise HTTPException(403, "Every rule must name exactly this tenant")
+        pinned = set(getattr(deps.schema_lock, "locks", {}) or {})
+        unknown = sorted(set(candidate.bindings) - pinned)
+        if unknown:
+            raise HTTPException(400, "Bindings name tools that are not approved: " + ", ".join(unknown)[:200])
+        workflow = getattr(getattr(deps, "protections", None), "workflow", None)
+        for tool, binding in candidate.bindings.items():
+            if binding.get("require_workflow_approval") and workflow is None:
+                raise HTTPException(400, "Workflow approval is not configured on this gateway")
+            if any(key in binding for key in GUARDS if binding.get(key) not in (None, False)) and deps.runtime_security is None:
+                raise HTTPException(400, "Guarded bindings need runtime security")
+        normalized = candidate.document(); sha = digest(normalized)
+        async with policy_lock:
+            audit(principal, "operator_replace_action_policy", "%s:%s" % (candidate.version, sha))
+            target = _Path(_os.environ["ACTION_POLICY_PATH"])
+            temporary = target.with_name("." + target.name + ".new")
+            try:
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    json.dump(normalized, handle, sort_keys=True, indent=1)
+                    handle.flush(); _os.fsync(handle.fileno())
+                _os.chmod(temporary, 0o600)
+                if target.exists():
+                    _os.replace(target, target.with_name(target.name + ".previous"))
+                _os.replace(temporary, target)
+            except OSError:
+                raise HTTPException(503, "Policy storage unavailable; policy unchanged")
+            policy.replace(normalized)
+        return reply({"version": candidate.version, "sha256": sha})
+    # --- end live action policy ---
+
     @router.post("/approvals")
     async def issue(request: Request):
         service = runtime(); principal = request.state.principal
