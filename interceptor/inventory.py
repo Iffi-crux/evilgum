@@ -21,9 +21,11 @@ def hashed(value):
 
 
 class InventoryStore:
-    def __init__(self,path,*,max_events=100000,clock=time.time):
+    def __init__(self,path,*,max_events=100000,clock=time.time,rolling=False):
         if type(max_events) is not int or not 1<=max_events<=1000000:raise ValueError('Invalid inventory capacity')
-        self.path,self.max_events,self.clock=str(path),max_events,clock
+        # rolling: keep the newest max_events events per tenant instead of refusing
+        # requests once full (entity first/last-seen counts are kept in full).
+        self.path,self.max_events,self.clock,self.rolling=str(path),max_events,clock,rolling is True
         Path(path).parent.mkdir(parents=True,exist_ok=True)
         sqlite3.connect(path).close()
         with self.connect() as db:
@@ -77,7 +79,9 @@ class InventoryStore:
             self._check(db)
             row=db.execute('SELECT sequence FROM inventory_tenants WHERE tenant=?',(tenant,)).fetchone()
             seq=(row[0] if row else 0)+1
-            if seq>self.max_events:raise RuntimeError('Tenant inventory capacity reached')
+            if seq>self.max_events:
+                if not self.rolling:raise RuntimeError('Tenant inventory capacity reached')
+                db.execute('DELETE FROM inventory_events WHERE tenant=? AND seq<=?',(tenant,seq-self.max_events))
             db.execute('INSERT OR REPLACE INTO inventory_tenants VALUES (?,?)',(tenant,seq))
             db.execute('INSERT INTO inventory_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (tenant,seq,agent,hashed(principal.session_id),method,tool,action,policy_version,hashed(provider),mode,'OBSERVED',now,now))
@@ -143,5 +147,7 @@ def configured_inventory(environment,path):
             active=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_profile'").fetchone() is not None
     if active and required!='true':raise ValueError('Activated inventory cannot be disabled silently')
     if required=='true':
-        return InventoryStore(path,max_events=int(environment.get('INVENTORY_MAX_EVENTS_PER_TENANT','100000')))
+        rolling=environment.get('INVENTORY_ROLLING','false')
+        if rolling not in {'true','false'}:raise ValueError('INVENTORY_ROLLING must be true or false')
+        return InventoryStore(path,max_events=int(environment.get('INVENTORY_MAX_EVENTS_PER_TENANT','100000')),rolling=rolling=='true')
     return None

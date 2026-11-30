@@ -264,7 +264,9 @@ def build_production_app(*, verifier_factory=JwtVerifier):
     from interceptor.output_provenance import configured_output_provenance
     output_provenance = configured_output_provenance(os.environ, data_dir / "security.db")
     from interceptor.inventory import configured_inventory
-    inventory = configured_inventory(os.environ, data_dir / "security.db")
+    # INVENTORY_DB_PATH: a separate file lets an older image (which never reads it)
+    # start after a rollback, since activated inventory cannot be silently disabled.
+    inventory = configured_inventory(os.environ, Path(os.environ.get("INVENTORY_DB_PATH", str(data_dir / "security.db"))))
     from interceptor.workload_policy import configured_workloads
     workloads = configured_workloads(os.environ, data_dir / "security.db", audit_log)
     deps = Deps(
