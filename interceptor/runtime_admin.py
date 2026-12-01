@@ -281,7 +281,24 @@ def create_runtime_admin(deps):
         if data["kind"] == "tenant": value = principal.tenant_id
         audit(principal, "operator_emergency_revoke", data["kind"]+":"+value)
         service.approvals.emergency_revoke(principal.tenant_id, data["kind"], value)
-        return reply({"status": "containment_active"})
+        return reply({"status": "containment_active", "kind": data["kind"], "value": value})
+
+    @router.get("/containment")
+    async def list_containment(request: Request):
+        service = runtime(); principal = request.state.principal
+        return reply({"active": service.approvals.emergency_list(principal.tenant_id)})
+
+    @router.post("/containment/lift")
+    async def lift_containment(request: Request):
+        # Undo of an emergency stop; audited like the stop itself.
+        service = runtime(); principal = request.state.principal
+        data = await body(request, ("kind", "value"))
+        if not isinstance(data["kind"], str) or data["kind"] not in {"agent", "tool", "tenant"}:
+            raise HTTPException(400, "Unsupported containment kind")
+        value = principal.tenant_id if data["kind"] == "tenant" else text(data["value"])
+        audit(principal, "operator_emergency_lift", data["kind"]+":"+value)
+        lifted = service.approvals.lift_emergency(principal.tenant_id, data["kind"], value)
+        return reply({"status": "lifted" if lifted else "not_active", "kind": data["kind"], "value": value})
 
     @router.post("/revocations")
     async def create_revocation(request: Request):

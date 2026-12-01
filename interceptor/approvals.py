@@ -43,6 +43,15 @@ class ApprovalStore:
     def emergency_revoke(self,tenant,kind,value):
         if kind not in {'agent','tool','tenant','session'}: raise ValueError('revocation kind must be agent, tool, tenant or session')
         with self._db() as db: db.execute('INSERT OR REPLACE INTO emergency_revocations VALUES(?,?,?,?)',(tenant,kind,value,int(self.clock())))
+    def emergency_list(self,tenant):
+        with self._db() as db:
+            return [{'kind':k,'value':v,'created':c} for k,v,c in db.execute(
+                'SELECT kind,value,created FROM emergency_revocations WHERE tenant=? ORDER BY created',(tenant,))]
+    def lift_emergency(self,tenant,kind,value):
+        """Undo an emergency stop (phase 32): calls covered only by it may run again."""
+        if kind not in {'agent','tool','tenant','session'}: raise ValueError('revocation kind must be agent, tool, tenant or session')
+        with self._db() as db:
+            return db.execute('DELETE FROM emergency_revocations WHERE tenant=? AND kind=? AND value=?',(tenant,kind,value)).rowcount==1
     def revoke_agent_approvals(self,tenant,agent):
         with self._db() as db:
             db.execute('UPDATE approvals SET revoked=1 WHERE tenant=? AND agent=?',(tenant,agent))

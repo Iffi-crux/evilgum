@@ -143,3 +143,34 @@ async def test_policy_replacement_refusals_leave_policy_unchanged(build, live, m
     assert response.status_code in (400, 403, 409)
     assert path.read_text() == before and policy.version == "v1"
     assert not any(r.get("outcome") == "operator_replace_action_policy" for r in records)
+
+
+@pytest.mark.asyncio
+async def test_emergency_stop_blocks_the_next_call_fast_and_resume_undoes_it(build, live):
+    """Phase 32: a stop takes effect on the very next call (timed) and can be undone."""
+    import time
+    path, policy, runtime, records, effects, provider, _ = live
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as upstream:
+        app, deps, priv = await _client(build, live, upstream)
+        agent = {"Authorization": "Bearer " + make_token(priv), **MCP}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert "error" not in (await client.post("/mcp", headers=agent, json=call({"workspace": "prod"}))).json()
+            started = time.perf_counter()
+            stop = await client.post("/admin/security/containment", headers=admin(priv),
+                                     json={"kind": "tool", "value": "calculate_math"})
+            blocked = (await client.post("/mcp", headers=agent, json=call({"workspace": "prod"}))).json()
+            elapsed = time.perf_counter() - started
+            assert stop.json()["status"] == "containment_active" and "error" in blocked
+            assert elapsed < 1.0                      # stop-to-block, including both HTTP round trips
+            listed = (await client.get("/admin/security/containment", headers=admin(priv))).json()["active"]
+            assert [(item["kind"], item["value"]) for item in listed] == [("tool", "calculate_math")]
+            calls_before = len(effects)
+            lift = await client.post("/admin/security/containment/lift", headers=admin(priv),
+                                     json={"kind": "tool", "value": "calculate_math"})
+            again = (await client.post("/mcp", headers=agent, json=call({"workspace": "prod"}))).json()
+            assert lift.json()["status"] == "lifted" and "error" not in again and len(effects) == calls_before + 1
+            # Stopping the whole tenant and resuming it works the same way.
+            await client.post("/admin/security/containment", headers=admin(priv), json={"kind": "tenant", "value": "x"})
+            assert "error" in (await client.post("/mcp", headers=agent, json=call({"workspace": "prod"}))).json()
+            await client.post("/admin/security/containment/lift", headers=admin(priv), json={"kind": "tenant", "value": "x"})
+            assert "error" not in (await client.post("/mcp", headers=agent, json=call({"workspace": "prod"}))).json()
