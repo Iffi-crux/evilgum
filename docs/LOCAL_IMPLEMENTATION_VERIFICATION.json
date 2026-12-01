@@ -1,0 +1,92 @@
+{
+  "date": "2026-10-17",
+  "overall_status": "incomplete; historical isolated phase tests are not end-to-end completion",
+  "current_integration_report": "LOCAL_RUNTIME_VERIFICATION.md",
+  "historical_test_counts_only": true,
+  "latest_full_regression": {
+    "date": "2026-10-18",
+    "passed": 346,
+    "failed": 0,
+    "warnings": 3,
+    "duration_seconds": 53.82,
+    "command": "python -m pytest -q -p pytest_asyncio.plugin -o faulthandler_timeout=40 tests --junitxml=.staging-work/closure-junit.xml --tb=short",
+    "environment": "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1; isolated local test process with loopback access",
+    "scope": "complete core pytest suite including actual MCP SDK loopback, gateway dispatch, persistence, replay and signed provider receipt checks",
+    "does_not_establish": [
+      "production deployment",
+      "real provider compatibility",
+      "multi-worker readiness",
+      "independent penetration testing",
+      "completion of all nine phases"
+    ]
+  },
+  "scope": "local EvilGum checkout only; synthetic data; no cloud or customer systems",
+  "phases": {
+    "1_exact_action_resource_authorization": {
+      "tests": 15,
+      "status": "passed"
+    },
+    "2_enforcement_path_coverage": {
+      "tests": 8,
+      "status": "passed"
+    },
+    "3_approvals_and_containment": {
+      "tests": 11,
+      "status": "passed"
+    },
+    "4_delegation_identity": {
+      "tests": 5,
+      "status": "passed"
+    },
+    "5_outcome_reconciliation": {
+      "tests": 5,
+      "status": "passed"
+    },
+    "6_transform_aware_dataflow": {
+      "tests": 8,
+      "status": "passed"
+    },
+    "7_supply_chain_integrity": {
+      "tests": 6,
+      "status": "passed"
+    },
+    "8_adapter_oauth_ssrf_boundaries": {
+      "tests": 14,
+      "status": "passed"
+    },
+    "9_fleet_reliability_primitives": {
+      "tests": 5,
+      "status": "passed"
+    }
+  },
+  "combined_expected_tests": 77,
+  "production_claims": {
+    "deployed": false,
+    "live_provider_certified": false,
+    "multi_worker_certified": false,
+    "independent_penetration_test_complete": false
+  },
+  "staging_regression": {
+    "date": "2026-10-17",
+    "region": "eu-north-1",
+    "instance_id": "i-0cd9d294751160b6d",
+    "passed": 317,
+    "failed": 0,
+    "warnings": 4,
+    "duration_seconds": 22.68,
+    "scope": "Python 3.12 clean installation in network-isolated Docker; synthetic providers; single worker",
+    "dependency_fix": "Declare sqlalchemy[asyncio] so greenlet is installed",
+    "command_id": "6d566836-9545-44ba-b3d2-fcf577514ee7"
+  },
+  "staging_load_baseline": {
+    "scope": "single worker, ten concurrent clients, synthetic upstream and audit, fakeredis; real gateway TCP",
+    "requests": 100,
+    "allowed_effects": 50,
+    "denied_effects": 0,
+    "elapsed_seconds": 60.00040178699999,
+    "p95_seconds": 0.7336610549999705,
+    "max_seconds": 0.7673952470000245
+  },
+  "latest_closure_report": "GATEWAY_CLOSURE_PROGRESS.md",
+  "latest_closure_evidence": "GATEWAY_CLOSURE_EVIDENCE.json"
+}

@@ -1,0 +1,239 @@
+"""Exact action/resource authorization layered after tool-name RBAC.
+
+The engine is deliberately provider-neutral. Each tool has a strict binding that
+extracts an action and named resource coordinates from its arguments. Grants are
+tenant and agent scoped; explicit denies win. Full arguments are never retained.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Any, Mapping
+from interceptor.sensitive_actions import validate_sensitive_policy
+from interceptor.erp_workflow import validate_transaction_policy, validate_transaction
+from interceptor.ci_adapter import validate_ci_scope, validate_ci_arguments, FIELDS as CI_FIELDS
+from interceptor.engagement_scope import validate_scope, enforce_scope, FIELDS as ENGAGEMENT_FIELDS
+
+
+class ActionPolicyError(ValueError):
+    pass
+
+
+# Every key a tool binding may carry. Anything else is rejected at load time:
+# a misspelled guard (for example "require_workflow_aproval") must never be
+# silently ignored and leave a tool unprotected.
+ALLOWED_BINDING_KEYS = frozenset({
+    "action_path", "static_action", "resources",
+    "require_approval", "require_delegation", "require_workflow_approval",
+    "sensitive_data", "transaction_policy",
+    "ci_scope", "ci_delegation_max_ttl", "engagement_scope",
+})
+
+
+@dataclass(frozen=True)
+class ActionDecision:
+    allowed: bool
+    reason: str
+    action: str = ""
+    resources: tuple[tuple[str, str], ...] = ()
+    policy_version: str = "disabled"
+
+    def audit_detail(self) -> str:
+        return json.dumps({
+            "reason": self.reason,
+            "action": self.action,
+            "resources": dict(self.resources),
+            "policy_version": self.policy_version,
+        }, sort_keys=True, separators=(",", ":"))
+
+
+def _path(value: Mapping[str, Any], dotted: str) -> Any:
+    # "=literal" names a fixed coordinate instead of an argument field, so a tool
+    # whose arguments carry no meaningful resource can still be bound exactly.
+    if dotted.startswith("="):
+        return dotted[1:]
+    current: Any = value
+    for segment in dotted.split("."):
+        if not segment or not isinstance(current, Mapping) or segment not in current:
+            raise ActionPolicyError(f"missing policy field '{dotted}'")
+        current = current[segment]
+    if isinstance(current, (Mapping, list, tuple, set)) or current is None:
+        raise ActionPolicyError(f"policy field '{dotted}' must be a scalar")
+    rendered = str(current)
+    if not rendered or len(rendered) > 512:
+        raise ActionPolicyError(f"policy field '{dotted}' is empty or too long")
+    return rendered
+
+
+class ActionPolicyEngine:
+    def __init__(self, document: Mapping[str, Any] | None = None):
+        document = document or {"enabled": False, "version": "disabled"}
+        if type(document.get("enabled", False)) is not bool:
+            raise ActionPolicyError("enabled must be a boolean")
+        self.enabled = document.get("enabled", False)
+        self.version = str(document.get("version", "unversioned"))
+        self.bindings = document.get("bindings", {}) or {}
+        self.rules = document.get("rules", []) or []
+        self._validate()
+
+    @classmethod
+    def load(cls, path: str | Path) -> "ActionPolicyEngine":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, Mapping):
+            raise ActionPolicyError("action policy root must be an object")
+        return cls(data)
+
+    @classmethod
+    def disabled(cls) -> "ActionPolicyEngine":
+        return cls()
+
+    def _validate(self) -> None:
+        if len(self.version) > 128 or not self.version:
+            raise ActionPolicyError("policy version must be 1..128 characters")
+        if not isinstance(self.bindings, Mapping) or not isinstance(self.rules, list):
+            raise ActionPolicyError("bindings must be an object and rules must be an array")
+        for tool, binding in self.bindings.items():
+            if not isinstance(tool, str) or not tool or not isinstance(binding, Mapping):
+                raise ActionPolicyError("invalid tool binding")
+            unknown = sorted(str(key) for key in binding if key not in ALLOWED_BINDING_KEYS)
+            if unknown:
+                raise ActionPolicyError(
+                    f"binding '{tool}' has unknown key(s) {', '.join(unknown)}; "
+                    f"allowed keys: {', '.join(sorted(ALLOWED_BINDING_KEYS))}")
+            if "sensitive_data" in binding:
+                try:
+                    validate_sensitive_policy(binding["sensitive_data"])
+                except ValueError as exc:
+                    raise ActionPolicyError(str(exc)) from exc
+            if "transaction_policy" in binding:
+                try:
+                    validate_transaction_policy(binding["transaction_policy"])
+                except ValueError as exc:
+                    raise ActionPolicyError(str(exc)) from exc
+            if "ci_scope" in binding:
+                try:
+                    validate_ci_scope(binding['ci_scope'])
+                    if (binding.get('static_action')!=binding['ci_scope']['action']
+                            or binding.get('resources')!={key:key for key in CI_FIELDS}):
+                        raise ValueError('CI scope requires exact action and all target coordinates')
+                except ValueError as exc:
+                    raise ActionPolicyError(str(exc)) from exc
+            if 'ci_delegation_max_ttl' in binding:
+                ttl=binding['ci_delegation_max_ttl']
+                if ('ci_scope' not in binding or binding.get('require_delegation') is not True
+                        or type(ttl) is not int or not 1<=ttl<=300):
+                    raise ActionPolicyError('CI delegation requires scope, delegation and TTL 1..300')
+            if 'engagement_scope' in binding:
+                try:
+                    validate_scope(binding['engagement_scope'])
+                    if binding.get('resources')!={key:key for key in ENGAGEMENT_FIELDS}:
+                        raise ValueError('Engagement resources must bind every target coordinate')
+                except ValueError as exc:raise ActionPolicyError(str(exc)) from exc
+            for flag in ("require_approval", "require_delegation", "require_workflow_approval"):
+                if type(binding.get(flag, False)) is not bool:
+                    raise ActionPolicyError(f"{flag} must be a boolean")
+            has_action = isinstance(binding.get("action_path"), str) or isinstance(binding.get("static_action"), str)
+            resources = binding.get("resources")
+            if not has_action or not isinstance(resources, Mapping) or not resources:
+                raise ActionPolicyError(f"binding '{tool}' requires an action and named resources")
+            if not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in resources.items()):
+                raise ActionPolicyError(f"binding '{tool}' has invalid resource paths")
+            if any(v.startswith("=") and not 2 <= len(v) <= 129 for v in resources.values()):
+                raise ActionPolicyError(f"binding '{tool}' has an empty or too long literal resource")
+        for rule in self.rules:
+            if not isinstance(rule, Mapping) or rule.get("effect") not in {"allow", "deny"}:
+                raise ActionPolicyError("each rule requires effect allow or deny")
+            for key in ("tenant", "agent", "tool"):
+                if not isinstance(rule.get(key), str) or not rule[key]:
+                    raise ActionPolicyError(f"rule requires non-empty {key}")
+            if not isinstance(rule.get("actions"), list) or not rule["actions"]:
+                raise ActionPolicyError("rule requires actions")
+            if not all(isinstance(pattern, str) and pattern for pattern in rule["actions"]):
+                raise ActionPolicyError("action patterns must be non-empty strings")
+            selectors = rule.get("resources")
+            if not isinstance(selectors, list) or not selectors or not all(isinstance(x, Mapping) for x in selectors):
+                raise ActionPolicyError("rule requires resource selector objects")
+            if not all(selector and all(isinstance(name, str) and name and isinstance(pattern, str) and pattern
+                                        for name, pattern in selector.items()) for selector in selectors):
+                raise ActionPolicyError("resource selectors require non-empty string names and patterns")
+
+    def document(self) -> dict[str, Any]:
+        """The current policy as a plain document (what replace() accepts)."""
+        return json.loads(json.dumps({"enabled": self.enabled, "version": self.version,
+                                      "bindings": self.bindings, "rules": self.rules}))
+
+    def replace(self, document: Mapping[str, Any]) -> None:
+        """Swap in a validated policy, in place.
+
+        The proxy, runtime security and workflow gate share this object, so they
+        all see the new policy at once. Validation happens on a fresh engine
+        first; an invalid document raises and leaves the current policy intact.
+        """
+        fresh = ActionPolicyEngine(json.loads(json.dumps(document)))
+        # One dict update: readers see the old or the new policy, never a mix.
+        self.__dict__.update({"enabled": fresh.enabled, "version": fresh.version,
+                              "bindings": fresh.bindings, "rules": fresh.rules})
+
+    def coordinates(self, tool: str, arguments: Any) -> tuple[str, dict[str, str]]:
+        """The action and named resources a bound tool call addresses.
+
+        Identical to what authorize() extracts, without evaluating any grant.
+        Raises ActionPolicyError when the tool is unbound or a field is missing.
+        """
+        binding = self.bindings.get(tool)
+        if not self.enabled or not isinstance(binding, Mapping) or not isinstance(arguments, Mapping):
+            raise ActionPolicyError("tool has no action-policy binding")
+        action = str(binding["static_action"]) if "static_action" in binding else _path(arguments, binding["action_path"])
+        return action, dict(sorted((name, _path(arguments, path)) for name, path in binding["resources"].items()))
+
+    def authorize(self, tenant: str, agent: str, tool: str, arguments: Any) -> ActionDecision:
+        if not self.enabled:
+            return ActionDecision(True, "action policy disabled", policy_version=self.version)
+        if not isinstance(arguments, Mapping):
+            return ActionDecision(False, "tool arguments must be an object", policy_version=self.version)
+        binding = self.bindings.get(tool)
+        if not isinstance(binding, Mapping):
+            return ActionDecision(False, "tool has no action-policy binding", policy_version=self.version)
+        try:
+            action = str(binding["static_action"]) if "static_action" in binding else _path(arguments, binding["action_path"])
+            resources = tuple(sorted((name, _path(arguments, path)) for name, path in binding["resources"].items()))
+        except (ActionPolicyError, KeyError, TypeError) as exc:
+            return ActionDecision(False, str(exc), policy_version=self.version)
+
+        applicable = [r for r in self.rules if fnmatchcase(tenant, r["tenant"])
+                      and fnmatchcase(agent, r["agent"]) and fnmatchcase(tool, r["tool"])
+                      and any(fnmatchcase(action, pattern) for pattern in r["actions"])]
+        denied = any(r["effect"] == "deny" and self._resource_match(resources, r["resources"]) for r in applicable)
+        allowed = any(r["effect"] == "allow" and self._resource_match(resources, r["resources"]) for r in applicable)
+        if denied:
+            return ActionDecision(False, "explicit deny rule matched", action, resources, self.version)
+        if allowed:
+            if 'engagement_scope' in binding:
+                try:enforce_scope(arguments,binding['engagement_scope'],tenant)
+                except ValueError:return ActionDecision(False,'engagement scope denied',action,resources,self.version)
+            if "ci_scope" in binding:
+                try:
+                    validate_ci_arguments(arguments,binding['ci_scope'])
+                except ValueError:
+                    return ActionDecision(False, "CI target denied", action, resources, self.version)
+            if "transaction_policy" in binding:
+                try:
+                    validate_transaction(arguments, binding["transaction_policy"])
+                except ValueError:
+                    return ActionDecision(False, "transaction workflow denied", action, resources, self.version)
+            return ActionDecision(True, "allow rule matched", action, resources, self.version)
+        return ActionDecision(False, "no exact action/resource grant matched", action, resources, self.version)
+
+    @staticmethod
+    def _resource_match(resources: tuple[tuple[str, str], ...], selectors: list[Mapping[str, Any]]) -> bool:
+        actual = dict(resources)
+        for selector in selectors:
+            if set(selector) != set(actual):
+                continue
+            if all(isinstance(pattern, str) and fnmatchcase(actual[name], pattern)
+                   for name, pattern in selector.items()):
+                return True
+        return False
+

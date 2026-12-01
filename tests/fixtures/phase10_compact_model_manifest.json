@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/StackOneHQ/defender",
+  "revision": "f417df6d906931351bfc31a1b58665cd3057d4c5",
+  "model_path": "src/classifiers/models/minilm-multihead-v5/",
+  "license": "Apache-2.0",
+  "files": {
+    "model_quantized.onnx": "3d4a1ba798c395c140202992c50e6c8de02fb1b9bd5aba6540848705b9c1e92c",
+    "tokenizer.json": "0d3aef594edd5f9b53e7f814277a9171dc70ff93eb66bda6e01f7aa53997d963",
+    "config.json": "9ac5b401b1ad005e0e2c3f7dfe5d05bbb59a4368b59438cd24bc93d5baa3c280",
+    "classifier_config.json": "cfae8dfeb561cea5c99a81bac41f5da1254b92c71be2f641486e9e63ade86032",
+    "LICENSE": "bd7e4afb04e979ba9bd17afdc88fd525489ff2489ee015e3071d0c5723079244"
+  }
+}

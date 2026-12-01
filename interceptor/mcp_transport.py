@@ -1,17 +1,58 @@
-"""Bounded stateless JSON profile of MCP 2025-11-25 Streamable HTTP.
+"""Bounded MCP compatibility profile: tools, approved resources and prompts.
 
 This module does not forward caller credentials, sessions, or arbitrary headers.
-It deliberately rejects SSE/stateful upstreams instead of bypassing inspection.
+It accepts legacy 2025-11-25 and stateless 2026-07-28 clients, and can bridge
+either one to a configured upstream version. Finite SSE responses are decoded
+before the normal security checks; stateful upstreams remain unsupported.
 """
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import logging
+import re
 
 from fastapi import HTTPException, Request
 
-PROTOCOL_VERSION = "2025-11-25"
-REQUEST_METHODS = {"initialize", "ping", "tools/list", "tools/call"}
+LEGACY_VERSION = "2025-11-25"
+MODERN_VERSION = "2026-07-28"
+PROTOCOL_VERSION = LEGACY_VERSION  # compatibility alias for existing callers
+SUPPORTED_VERSIONS = (MODERN_VERSION, LEGACY_VERSION)
+# Read-only resource and prompt requests are mediated like tools. Subscriptions,
+# sampling, elicitation, roots and every other server-initiated request remain
+# outside the profile.
+RESOURCE_PROMPT_METHODS = {"resources/list", "resources/templates/list", "resources/read",
+                           "prompts/list", "prompts/get"}
+LEGACY_METHODS = {"initialize", "ping", "tools/list", "tools/call"} | RESOURCE_PROMPT_METHODS
+MODERN_METHODS = {"server/discover", "ping", "tools/list", "tools/call"} | RESOURCE_PROMPT_METHODS
+# Listing method -> (result key, identity field of each item, noun for errors).
+LIST_METHODS = {
+    "tools/list": ("tools", "name", "tool"),
+    "resources/list": ("resources", "uri", "resource"),
+    "resources/templates/list": ("resourceTemplates", "uriTemplate", "resource template"),
+    "prompts/list": ("prompts", "name", "prompt"),
+}
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+# A paginated upstream tools/list is followed by the gateway itself, so clients
+# always receive one complete listing and never an upstream cursor.
+MAX_LIST_PAGES = 10
+MAX_LIST_TOOLS = 100
+MAX_LIST_ITEMS = MAX_LIST_TOOLS  # the same bound for every merged listing
+MAX_CURSOR_CHARS = 1024
+CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+
+
+class UnsupportedProtocolVersion(ValueError):
+    def __init__(self, requested):
+        self.requested = requested if isinstance(requested, str) else ""
+        super().__init__("unsupported MCP protocol version")
+
+
+def unsupported_version_error(message, error):
+    return {"jsonrpc": "2.0", "id": message.get("id") if isinstance(message, dict) else None,
+            "error": {"code": -32022, "message": "Unsupported protocol version",
+                      "data": {"supported": list(SUPPORTED_VERSIONS), "requested": error.requested}}}
 
 
 def validate_headers(request: Request, cfg) -> None:
@@ -22,7 +63,7 @@ def validate_headers(request: Request, cfg) -> None:
         raise HTTPException(400, "This endpoint supports stateless requests without resumption only")
 
 
-def validate_message(request: Request, message) -> None:
+def validate_message(request: Request, message) -> str:
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise HTTPException(415, "Content-Type must be application/json")
     accepts = {part.split(";", 1)[0].strip().lower() for part in request.headers.get("accept", "").split(",")}
@@ -36,24 +77,49 @@ def validate_message(request: Request, message) -> None:
     params = message.get("params", {})
     if not isinstance(params, dict):
         raise HTTPException(400, "params must be an object")
-    if method == "notifications/initialized":
+    header_version = request.headers.get("mcp-protocol-version")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    modern_marker = isinstance(meta, dict) and VERSION_KEY in meta
+    if method == "initialize":
+        version = params.get("protocolVersion")
+    elif modern_marker or header_version == MODERN_VERSION or method == "server/discover":
+        version = meta.get(VERSION_KEY) if isinstance(meta, dict) else header_version
+    else:
+        version = header_version
+    if version not in SUPPORTED_VERSIONS:
+        raise UnsupportedProtocolVersion(version)
+    if version == MODERN_VERSION:
+        if method not in MODERN_METHODS:
+            raise HTTPException(400, "Method is outside the supported modern tools-only profile")
+        if "params" not in message or not isinstance(meta, dict):
+            raise HTTPException(400, "Modern MCP requests require params._meta")
+        if meta.get(VERSION_KEY) != MODERN_VERSION or header_version != MODERN_VERSION:
+            raise HTTPException(400, "Modern MCP metadata and protocol header must match")
+        if not isinstance(meta.get(CAPABILITIES_KEY), dict):
+            raise HTTPException(400, "Modern MCP requests require per-request client capabilities")
+        client_info = meta.get("io.modelcontextprotocol/clientInfo")
+        if client_info is not None and (not isinstance(client_info, dict)
+                or not all(isinstance(client_info.get(k), str) and client_info[k] for k in ("name", "version"))):
+            raise HTTPException(400, "Invalid modern MCP client information")
+        if "inputResponses" in params or "requestState" in params:
+            raise HTTPException(400, "Input-required continuation is outside the supported tools-only profile")
+        if type(message.get("id")) not in (str, int):
+            raise HTTPException(400, "Modern MCP requests require a string or integer id")
+    elif method == "notifications/initialized":
         if "id" in message:
             raise HTTPException(400, "Notifications must not have an id")
-    elif method in REQUEST_METHODS:
+    elif method in LEGACY_METHODS:
         if type(message.get("id")) not in (str, int):
             raise HTTPException(400, "Requests require a string or integer id")
     else:
         raise HTTPException(400, "Method is outside the supported tools-only profile")
-    version = request.headers.get("mcp-protocol-version")
-    if method == "initialize":
-        if params.get("protocolVersion") != PROTOCOL_VERSION:
-            raise HTTPException(400, f"Supported MCP version: {PROTOCOL_VERSION}")
+    if version == LEGACY_VERSION and method == "initialize":
         if params.get("capabilities", {}) != {}:
             raise HTTPException(400, "Client capabilities are unsupported in this stateless profile")
-        if version is not None and version != PROTOCOL_VERSION:
+        if header_version is not None and header_version != LEGACY_VERSION:
             raise HTTPException(400, "Protocol header does not match initialization")
-    elif version != PROTOCOL_VERSION:
-        raise HTTPException(400, f"MCP-Protocol-Version must be {PROTOCOL_VERSION}")
+    elif version == LEGACY_VERSION and header_version != LEGACY_VERSION:
+        raise HTTPException(400, f"MCP-Protocol-Version must be {LEGACY_VERSION}")
     if method == "tools/call":
         if not isinstance(params.get("name"), str) or not params["name"]:
             raise HTTPException(400, "Tool name is required")
@@ -61,39 +127,282 @@ def validate_message(request: Request, message) -> None:
             raise HTTPException(400, "Tool arguments must be an object")
         if "task" in params:
             raise HTTPException(400, "Task-augmented calls are unsupported")
+    if method == "resources/read":
+        if not isinstance(params.get("uri"), str) or not params["uri"]:
+            raise HTTPException(400, "Resource URI is required")
+        if set(params) - {"uri", "_meta"}:
+            raise HTTPException(400, "Unsupported resources/read parameters")
+    if method == "prompts/get":
+        if not isinstance(params.get("name"), str) or not params["name"]:
+            raise HTTPException(400, "Prompt name is required")
+        if not isinstance(params.get("arguments", {}), dict):
+            raise HTTPException(400, "Prompt arguments must be an object")
+        if set(params) - {"name", "arguments", "_meta"}:
+            raise HTTPException(400, "Unsupported prompts/get parameters")
+    return version
 
 
-async def forward_json(client, cfg, message):
+def gateway_capabilities(approved=None, upstream=None):
+    """Capabilities EvilGum presents: tools always; resources/prompts only when
+    this deployment approved at least one (and, when the upstream's own
+    initialize result is known, the upstream also offers them). Subscriptions
+    and change notifications are never offered."""
+    approved = approved or {}
+    capabilities = {"tools": {"listChanged": False}}
+    def offered(name):
+        return approved.get(name) is True and (upstream is None or (
+            isinstance(upstream, dict) and isinstance(upstream.get(name), dict)))
+    if offered("resources"):
+        capabilities["resources"] = {"subscribe": False, "listChanged": False}
+    if offered("prompts"):
+        capabilities["prompts"] = {"listChanged": False}
+    return capabilities
+
+
+def discovery_response(message, approved=None):
+    return {"jsonrpc": "2.0", "id": message["id"], "result": {
+        "supportedVersions": list(SUPPORTED_VERSIONS),
+        "capabilities": gateway_capabilities(approved),
+        "cacheScope": "private", "ttlMs": 300000, "resultType": "complete",
+        "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "evilgum", "version": "0.6"}}}}
+
+
+def legacy_initialize_response(message, approved=None):
+    """Terminate the legacy handshake when the configured upstream is stateless.
+
+    The 2026 protocol has no initialize exchange. EvilGum therefore presents its
+    own deliberately limited legacy capabilities and translates subsequent
+    tools requests at the trust boundary.
+    """
+    return {"jsonrpc": "2.0", "id": message["id"], "result": {
+        "protocolVersion": LEGACY_VERSION,
+        "capabilities": gateway_capabilities(approved),
+        "serverInfo": {"name": "evilgum", "version": "0.6"}}}
+
+
+def _bridge_request(message, client_version, upstream_version):
+    outgoing = copy.deepcopy(message)
+    params = outgoing.get("params", {})
+    if client_version == MODERN_VERSION and upstream_version == LEGACY_VERSION:
+        params.pop("_meta", None)
+    elif client_version == LEGACY_VERSION and upstream_version == MODERN_VERSION:
+        params["_meta"] = {VERSION_KEY: MODERN_VERSION, CAPABILITIES_KEY: {}}
+    outgoing["params"] = params
+    return outgoing
+
+
+def _bridge_response(payload, method, client_version, upstream_version):
+    if "result" not in payload or client_version == upstream_version:
+        return payload
+    result = payload["result"]
+    if not isinstance(result, dict):
+        raise ValueError("Invalid upstream result")
+    if client_version == MODERN_VERSION:
+        result["resultType"] = "complete"
+        result.setdefault("_meta", {"io.modelcontextprotocol/serverInfo": {"name": "evilgum", "version": "0.6"}})
+        if method in LIST_METHODS:
+            result.update(cacheScope="private", ttlMs=0)
+    else:
+        for key in ("resultType", "cacheScope", "ttlMs", "_meta"):
+            result.pop(key, None)
+    return payload
+
+
+def valid_cursor(value) -> bool:
+    """An opaque pagination cursor: 1..1024 printable ASCII characters."""
+    return (isinstance(value, str) and 1 <= len(value) <= MAX_CURSOR_CHARS
+            and all(32 <= ord(c) <= 126 for c in value))
+
+
+def _validate_upstream_result(payload, method, version):
+    if "result" not in payload:
+        return
+    result = payload["result"]
+    if not isinstance(result, dict):
+        raise ValueError("Invalid upstream result")
+    if method in LIST_METHODS and result.get("nextCursor") is not None and not valid_cursor(result["nextCursor"]):
+        raise ValueError(f"Invalid upstream {method} cursor")
+    if method == "resources/read" and not isinstance(result.get("contents"), list):
+        raise ValueError("Invalid resources/read result")
+    if method == "prompts/get" and not isinstance(result.get("messages"), list):
+        raise ValueError("Invalid prompts/get result")
+    if version == MODERN_VERSION:
+        if result.get("resultType") != "complete":
+            raise ValueError("Unsupported modern MCP result type")
+        if method in LIST_METHODS and (not isinstance(result.get(LIST_METHODS[method][0]), list)
+                or result.get("cacheScope") not in {"private", "public"}
+                or type(result.get("ttlMs")) is not int or result["ttlMs"] < 0):
+            raise ValueError(f"Invalid modern {method} result")
+        if method == "tools/call" and not isinstance(result.get("content"), list):
+            raise ValueError("Invalid modern tools/call result")
+
+
+def _decode_finite_sse(data: bytes):
+    """Decode one completed SSE message within the transport's existing limits."""
+    text = data.decode('utf-8-sig', errors='strict')
+    lines = re.split(r'\r\n|\r|\n', text)
+    event_type = ''
+    fields = []
+    messages = []
+    for line in lines[:-1]:
+        if not line:
+            if fields and '\n'.join(fields):
+                if event_type not in ('', 'message'):
+                    raise ValueError('Unsupported SSE event type')
+                messages.append(json.loads('\n'.join(fields)))
+                if len(messages) > 1:
+                    raise ValueError('Multiple SSE messages are unsupported')
+            fields = []
+            event_type = ''
+            continue
+        if line.startswith(':'):
+            continue
+        name, separator, value = line.partition(':')
+        if separator and value.startswith(' '):
+            value = value[1:]
+        if name == 'data':
+            fields.append(value)
+        elif name == 'event':
+            event_type = value
+    if lines[-1] or fields or len(messages) != 1:
+        raise ValueError('Incomplete SSE response')
+    return messages[0]
+
+
+async def forward_json(client, cfg, message, **options):
     """Return a validated RPC response, or None for an accepted notification.
 
     A total deadline also bounds servers that trickle bytes indefinitely. Limits
-    apply to decoded bytes, including compressed responses.
+    apply to decoded bytes, including compressed responses. A tools/list is
+    followed across upstream pages within one deadline and one size budget; so
+    are resources/list, resources/templates/list and prompts/list.
     """
+    if isinstance(message, dict) and message.get("method") in LIST_METHODS and "id" in message:
+        return await asyncio.wait_for(_forward_list(client, cfg, message, **options),
+                                      timeout=cfg.mcp_upstream_timeout_seconds)
+    return await _forward_once(client, cfg, message, **options)
+
+
+async def _forward_list(client, cfg, message, **options):
+    """Merge a paginated upstream listing; a single page is returned unchanged.
+
+    Bounds: at most MAX_LIST_PAGES pages and MAX_LIST_ITEMS items, all pages
+    together within mcp_max_response_bytes, no repeated cursor and no item
+    (tool/prompt name, resource URI, template) listed twice. Any violation
+    fails closed: a partial listing is never returned, and no upstream cursor
+    ever reaches the client.
+    """
+    key, identity, noun = LIST_METHODS[message["method"]]
+    if message.get("params", {}).get("cursor") is not None:
+        raise ValueError("Client pagination cursors are unsupported")
+    sizes = []
+    first = await _forward_once(client, cfg, message, size_out=sizes, **options)
+    if not isinstance(first, dict) or "result" not in first:
+        return first
+    result = first["result"]
+    cursor = result.pop("nextCursor", None)
+    if cursor is None:
+        return first
+    # Only the first exchange may observe a session or provider receipt.
+    later = {**options, "receipt_out": None, "allow_session_creation": False, "session_out": None}
+    names, seen, items, pages = set(), set(), [], 1
+
+    def merge(page_result):
+        if not isinstance(page_result.get(key), list):
+            raise ValueError(f"Invalid paginated {noun} listing")
+        for item in page_result[key]:
+            name = item.get(identity) if isinstance(item, dict) else None
+            if not isinstance(name, str):
+                raise ValueError(f"Invalid paginated {noun} definition")
+            if name in names:
+                raise ValueError(f"Upstream listed a {noun} on more than one page")
+            names.add(name)
+            items.append(item)
+        if len(items) > MAX_LIST_ITEMS:
+            raise ValueError(f"Upstream {noun} listing exceeds the {noun} limit")
+
+    merge(result)
+    while cursor is not None:
+        if cursor in seen:
+            raise ValueError(f"Upstream repeated a {message['method']} cursor")
+        seen.add(cursor)
+        pages += 1
+        if pages > MAX_LIST_PAGES:
+            raise ValueError(f"Upstream {noun} listing exceeds the page limit")
+        page_message = copy.deepcopy(message)
+        page_message["params"] = {**message.get("params", {}), "cursor": cursor}
+        page = await _forward_once(client, cfg, page_message, size_out=sizes, **later)
+        if sum(sizes) > cfg.mcp_max_response_bytes:
+            raise ValueError(f"Upstream {noun} listing exceeds limit")
+        if not isinstance(page, dict) or "result" not in page:
+            raise ValueError(f"Upstream {noun} listing could not be completed")
+        cursor = page["result"].get("nextCursor")
+        merge(page["result"])
+    result[key] = items
+    return first
+
+
+async def _forward_once(client, cfg, message, *, protocol_version=LEGACY_VERSION,
+                        gateway_attestation=None, receipt_out=None, upstream_session=None,
+                        allow_session_creation=False, session_out=None, size_out=None, approved=None):
+    upstream_version = cfg.mcp_upstream_protocol_version
+    outgoing = _bridge_request(message, protocol_version, upstream_version)
     headers = {"Accept": "application/json, text/event-stream",
-               "MCP-Protocol-Version": PROTOCOL_VERSION}
+               "MCP-Protocol-Version": upstream_version}
+    if gateway_attestation is not None:
+        headers["X-EvilGum-Attestation"] = gateway_attestation
+    if upstream_session is not None:
+        headers['MCP-Session-Id'] = upstream_session
+    if upstream_session is not None or allow_session_creation:
+        # httpx clients retain upstream cookies by default. A shared client must
+        # not replay a cookie from one identity into another identity's session.
+        headers['Cookie'] = ''
+
     async def exchange():
-        async with client.stream("POST", cfg.upstream_url, json=message, headers=headers, follow_redirects=False) as response:
+        async with client.stream("POST", cfg.upstream_url, json=outgoing, headers=headers, follow_redirects=False) as response:
+            if response.status_code == 404 and upstream_session is not None:
+                from interceptor.upstream_sessions import UpstreamSessionExpired
+                raise UpstreamSessionExpired()
             response.raise_for_status()
-            if "mcp-session-id" in response.headers:
-                raise ValueError("Stateful upstreams are unsupported")
-            if "id" not in message:
+            received_session = response.headers.get('mcp-session-id')
+            if received_session is not None:
+                if (not 1 <= len(received_session) <= 256
+                        or not all(33 <= ord(c) <= 126 for c in received_session)):
+                    raise ValueError('Invalid upstream session identifier')
+                if upstream_session is not None and received_session != upstream_session:
+                    raise ValueError('Upstream session identifier changed')
+                if upstream_session is None and not allow_session_creation:
+                    if outgoing.get("method") != "initialize":
+                        raise ValueError('Stateful upstreams are unsupported')
+                    # Some servers (for example GitHub's) issue a session at
+                    # initialize yet serve requests without it. Never send it;
+                    # close it below. A server that truly needs it fails closed
+                    # on the next request.
+                    advisory_session.append(received_session)
+                if allow_session_creation and session_out is not None:
+                    session_out.append(received_session)
+            if "id" not in outgoing:
                 if response.status_code != 202:
                     raise ValueError("Upstream did not acknowledge notification")
                 return None
             if response.status_code != 200:
                 raise ValueError("Upstream returned no RPC result")
-            if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-                raise ValueError("Upstream must use JSON responses; SSE is unsupported")
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type not in {"application/json", "text/event-stream"}:
+                raise ValueError("Unsupported upstream response type")
             chunks, size = [], 0
             async for chunk in response.aiter_bytes():
                 size += len(chunk)
                 if size > cfg.mcp_max_response_bytes:
                     raise ValueError("Upstream response exceeds limit")
                 chunks.append(chunk)
-            payload = json.loads(b"".join(chunks))
+            body = b"".join(chunks)
+            if size_out is not None:
+                size_out.append(size)
+            payload = _decode_finite_sse(body) if content_type == "text/event-stream" else json.loads(body)
             if (not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0"
-                    or type(payload.get("id")) is not type(message["id"])
-                    or payload.get("id") != message["id"]
+                    or type(payload.get("id")) is not type(outgoing["id"])
+                    or payload.get("id") != outgoing["id"]
                     or ("result" in payload) == ("error" in payload)
                     or "method" in payload):
                 raise ValueError("Invalid upstream response envelope")
@@ -101,11 +410,33 @@ async def forward_json(client, cfg, message):
                 error = payload["error"]
                 if not isinstance(error, dict) or type(error.get("code")) is not int or not isinstance(error.get("message"), str):
                     raise ValueError("Invalid upstream error")
-            if message["method"] == "initialize" and "result" in payload:
+            if outgoing["method"] == "initialize" and "result" in payload:
                 result = payload["result"]
-                if not isinstance(result, dict) or result.get("protocolVersion") != PROTOCOL_VERSION:
+                if not isinstance(result, dict) or result.get("protocolVersion") != LEGACY_VERSION:
                     raise ValueError("Upstream negotiated an unsupported protocol")
-                # Do not advertise capabilities for methods this gateway rejects.
-                result["capabilities"] = {"tools": {"listChanged": False}}
+                # Do not advertise capabilities for methods this gateway rejects:
+                # resources/prompts only when approved here and offered upstream.
+                result["capabilities"] = gateway_capabilities(
+                    approved, result["capabilities"] if isinstance(result.get("capabilities"), dict) else {})
+            if receipt_out is not None and "x-evilgum-receipt" in response.headers:
+                receipt = response.headers["x-evilgum-receipt"]
+                if len(receipt) > 16384:
+                    raise ValueError("Provider receipt too large")
+                receipt_out.append(receipt)
+            _validate_upstream_result(payload, message["method"], upstream_version)
+            payload = _bridge_response(payload, message["method"], protocol_version, upstream_version)
+            _validate_upstream_result(payload, message["method"], protocol_version)
+            if allow_session_creation and not received_session:
+                raise ValueError('Upstream did not create a session')
             return payload
-    return await asyncio.wait_for(exchange(), timeout=cfg.mcp_upstream_timeout_seconds)
+    advisory_session = []
+    try:
+        return await asyncio.wait_for(exchange(), timeout=cfg.mcp_upstream_timeout_seconds)
+    finally:
+        if advisory_session:
+            from interceptor.upstream_sessions import close_upstream_session
+            try:
+                await close_upstream_session(client, cfg, advisory_session[0])
+            except Exception:
+                # The identifier is never reused or exposed; the upstream expires it.
+                logging.getLogger(__name__).warning('Unused upstream session could not be closed')

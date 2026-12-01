@@ -1,0 +1,44 @@
+{
+  "phase": 8,
+  "atlas_record": "MCP-009",
+  "status": "verified_for_configured_gateway_owned_fetch_boundary",
+  "focused_tests": 26,
+  "combined_boundary_tests": 49,
+  "local_regression": {
+    "tests": 449,
+    "warnings": 119,
+    "duration_seconds": 66.79,
+    "note": "SQLAlchemy pure-Python fallback used because Windows Application Control blocked its optional accelerator DLL; all DLLs were restored after the run"
+  },
+  "staging": {
+    "instance_id": "i-0cd9d294751160b6d",
+    "ssm_command_id": "2e1c6dd5-919e-48e1-8e19-fbb8f8835d70",
+    "bundle_files": 92,
+    "bundle_sha256": "724daa2c7c8b0b4c3ce83f1385dd7bbe244a2f309986e81d451773c3906dab1d",
+    "tests": 449,
+    "warnings": 4,
+    "duration_seconds": 34.11
+  },
+  "real_network_boundary": {
+    "ssm_command_id": "7a39ddd9-462c-4250-9aa9-dd556aad8c5b",
+    "tests": 6,
+    "warnings": 1,
+    "duration_seconds": 6.08,
+    "network": "none"
+  },
+  "properties_verified": [
+    "configured fetch tools execute inside the gateway and never reach the upstream MCP server",
+    "credential-free HTTPS and exact canonical hostname allowlists",
+    "public-address-only resolution for IPv4 and IPv6",
+    "numeric pinned connect with DNS and peer revalidation before hostname-verified TLS",
+    "no redirects, environment proxies, caller headers, compression or automatic retries",
+    "bounded time, body size, declared length, content type, PDF pages and extracted text",
+    "resource-bounded PDF subprocess and fail-closed malformed document handling",
+    "gateway-owned untrusted provenance without raw URL, query or document audit leakage",
+    "hostile returned instructions are redacted and returned data taints later sink decisions",
+    "coarse and value-level information-flow enforcement remain on the real MCP path"
+  ],
+  "external_acceptance": "a reviewed real-host allowlist and real customer/provider document workflow remain deployment acceptance checks",
+  "protected_instances_changed": false,
+  "production_deployed": false
+}

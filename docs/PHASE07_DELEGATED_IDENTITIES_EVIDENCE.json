@@ -1,0 +1,37 @@
+{
+  "phase": 7,
+  "atlas_record": "MCP-008",
+  "status": "verified_for_supported_gateway_boundary",
+  "focused_tests": 15,
+  "delegation_runtime_boundary_tests": 56,
+  "local_regression": {
+    "tests": 423,
+    "warnings": 119,
+    "duration_seconds": 36.51,
+    "note": "SQLAlchemy pure-Python fallback used because Windows Application Control blocked its optional accelerator DLL; DLLs were restored after the run"
+  },
+  "staging": {
+    "instance_id": "i-0cd9d294751160b6d",
+    "ssm_command_id": "88706cbb-5fa1-4012-909c-9075b280f9b5",
+    "bundle_files": 89,
+    "bundle_sha256": "db16b6cbe550a3a2da2b82401b6093307f889a2f3c006e3fc010eaed35f615d2",
+    "tests": 423,
+    "warnings": 4,
+    "duration_seconds": 33.05
+  },
+  "properties_verified": [
+    "authenticated parent tenant, subject and session binding",
+    "child capability, lifetime and depth attenuation",
+    "different session binding at each agent hop",
+    "complete registered root-to-leaf verification",
+    "token, ancestor and subject revocation propagation",
+    "ancestor offboarding blocks a descendant before provider effect",
+    "child retains independent JWT, RBAC and action-policy checks",
+    "signed call graph contains a structurally verified actor chain",
+    "access and delegation credentials are not forwarded upstream",
+    "exchange responses are non-cacheable and audit omits credentials"
+  ],
+  "external_acceptance": "production authorization-server OAuth token exchange and consent plus a real third-party provider remain deployment checks",
+  "protected_instances_changed": false,
+  "production_deployed": false
+}

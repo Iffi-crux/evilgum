@@ -1,0 +1,35 @@
+{
+  "phase": 1,
+  "atlas_record": "MCP-001",
+  "status": "verified",
+  "local": {
+    "focused_tests": 33,
+    "full_regression_tests": 352,
+    "warnings": 119,
+    "full_duration_seconds": 56.92
+  },
+  "properties_verified": [
+    "tenant-scoped durable offboarding",
+    "all supported MCP methods blocked before provider forwarding",
+    "same-name cross-tenant isolation",
+    "restart persistence",
+    "fresh token required after reinstatement",
+    "identity store outage fails closed",
+    "outstanding approvals revoked",
+    "outstanding delegations revoked",
+    "caller credentials and arbitrary secret headers stripped",
+    "100-identity isolation exercise"
+  ],
+  "staging": {
+    "instance": "i-0cd9d294751160b6d",
+    "authorized_account": "183863150750",
+    "command_id": "ad09b866-0fcb-40ed-875b-e59179022c84",
+    "dispatched": true,
+    "status": "Success",
+    "tests": 352,
+    "warnings": 4,
+    "duration_seconds": 27.74
+  },
+  "protected_instances_changed": false,
+  "production_deployed": false
+}
