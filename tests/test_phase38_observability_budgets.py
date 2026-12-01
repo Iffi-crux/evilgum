@@ -230,7 +230,8 @@ def test_gateway_runtime_security_integration(tmp_path):
 
     principal = MockPrincipal("tenant-alpha")
 
-    # 1. Cross-tenant query blocked at gateway dispatch
+    # 1. Cross-tenant query blocked at gateway dispatch, as a policy denial (ValueError):
+    #    the proxy answers "Runtime authorization denied", not a 503 storage fault.
     blocked_element = {
         "params": {
             "name": "query_metrics",
@@ -240,7 +241,7 @@ def test_gateway_runtime_security_integration(tmp_path):
             },
         }
     }
-    with pytest.raises(CrossTenantTelemetryAccessDeniedError):
+    with pytest.raises(ValueError, match="telemetry query denied: CrossTenantTelemetryAccessDeniedError"):
         runtime.before_dispatch(principal, blocked_element, {}, [])
 
     # 2. Legitimate query permitted
@@ -269,3 +270,18 @@ def test_end_to_end_telemetry_isolation_harness():
     assert results["cardinality_explosion_blocked"] >= 1
     assert results["budget_exhaustion_blocked"] >= 1
 
+
+
+def test_gateway_builder_switches_the_guard_on_by_default():
+    """Phase 38 is live in every gateway with runtime security unless explicitly switched off."""
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1].joinpath("interceptor", "app.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("OBSERVABILITY_GUARD", "on")' in source
+    assert "observability_guard=observability_guard" in source
+    lenient = TenantTelemetryScopeEnforcer(require_explicit_selector=False)
+    # Lenient default: an unscoped query of the workspace's own data is allowed ...
+    assert lenient.enforce_tenant_scope({"query": "up"}, "eg" + "a" * 18)["tenant"] == "eg" + "a" * 18
+    # ... while naming another tenant or evading the selector is refused.
+    for query in ('up{tenant="other"}', 'up{tenant=~".*"}'):
+        with pytest.raises(CrossTenantTelemetryAccessDeniedError):
+            lenient.enforce_tenant_scope({"query": query}, "eg" + "a" * 18)

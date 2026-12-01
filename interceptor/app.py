@@ -211,12 +211,25 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         attestation_secret = hmac.new(delegation_secret, b"evilgum-provider-attestation-v1", hashlib.sha256).digest()
         from interceptor.mediation import configured_signer
         attestor = configured_signer(os.environ, lambda: GatewayAttestor(attestation_secret))
+        # Phase 38: bounded, tenant-safe telemetry queries. On by default; it acts only on
+        # telemetry tools (query_metrics, promql, logql, ...). The lenient default refuses
+        # queries that name another tenant or evade the tenant selector, plus runaway cost;
+        # OBSERVABILITY_REQUIRE_TENANT_SELECTOR=true also demands an explicit tenant label.
+        observability_guard = None
+        observability = os.environ.get("OBSERVABILITY_GUARD", "on")
+        if observability not in {"on", "off"}:
+            raise RuntimeError("OBSERVABILITY_GUARD must be on or off")
+        if observability == "on":
+            from interceptor.observability_budget import ObservabilityGuard, TenantTelemetryScopeEnforcer
+            observability_guard = ObservabilityGuard(scope_enforcer=TenantTelemetryScopeEnforcer(
+                require_explicit_selector=os.environ.get("OBSERVABILITY_REQUIRE_TENANT_SELECTOR", "false") == "true"))
         runtime_security = RuntimeSecurity(action_policy,
             ApprovalStore(data_dir / "security.db"),
             DelegationAuthority(delegation_secret, path=data_dir / "security.db"),
             OutcomeLedger(data_dir / "security.db"), attestor=attestor, provider=cfg.upstream_url,
             receipt_verifier=receipt_verifier, call_graph=call_graph,
-            workflow_approval_guard=protections.workflow if protections is not None else None)
+            workflow_approval_guard=protections.workflow if protections is not None else None,
+            observability_guard=observability_guard)
     webhook_url = os.environ.get("WEBHOOK_URL")
     _alert_client = httpx.AsyncClient(verify=True, timeout=httpx.Timeout(5.0))
 

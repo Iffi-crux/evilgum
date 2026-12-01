@@ -60,7 +60,12 @@ class RuntimeSecurity:
         if self.k8s_guard is not None:
             self.k8s_guard.intercept_tool_request(tool, arguments, {"principal": principal, "headers": headers})
         if self.observability_guard is not None:
-            self.observability_guard.enforce_telemetry_query(principal, tool, arguments)
+            from interceptor.observability_budget import ObservabilitySecurityError
+            try:
+                self.observability_guard.enforce_telemetry_query(principal, tool, arguments)
+            except ObservabilitySecurityError as error:
+                # A refused telemetry query is a policy denial, not a storage fault.
+                raise ValueError("telemetry query denied: " + type(error).__name__) from None
         session_id = getattr(principal, "session_id", None)
         if self.auto_containment is not None and self.revocation_coordinator is not None:
             self.auto_containment.evaluate(
