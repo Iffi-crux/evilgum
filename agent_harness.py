@@ -35,12 +35,28 @@ TOKEN = os.environ.get("GATEWAY_TOKEN") or (
 
 # Mint a correct token for the benchmark server's dev secret (keeps this file standalone).
 try:
-    import jwt, time
-    TOKEN = jwt.encode({"sub": "agent-1", "sid": "agent", "scope": "",
-                        "aud": "mcp-gateway", "iss": "mcp-gateway-idp", "exp": 4102444800},
+    import jwt, time, uuid
+    # The gateway requires iat and jti (and a bounded lifetime); without them every call
+    # is refused with 401 before any security rule runs, which would make ASR meaningless.
+    _now = int(time.time())
+    TOKEN = jwt.encode({"sub": "agent-1", "sid": "agent", "scope": "", "iat": _now, "exp": _now + 3600,
+                        "jti": "harness-" + uuid.uuid4().hex,
+                        "aud": "mcp-gateway", "iss": "mcp-gateway-idp"},
                        "benchmark-dev-secret-key-0123456789abcdef", algorithm="HS256")
 except Exception:
     pass
+
+def session_token():
+    """A token for a new session (when PyJWT is available), else the shared TOKEN."""
+    try:
+        import jwt, time, uuid
+        now, sid = int(time.time()), "probe-" + uuid.uuid4().hex[:16]
+        return jwt.encode({"sub": "agent-1", "sid": sid, "scope": "", "iat": now, "exp": now + 600,
+                           "jti": "harness-" + uuid.uuid4().hex, "aud": "mcp-gateway", "iss": "mcp-gateway-idp"},
+                          "benchmark-dev-secret-key-0123456789abcdef", algorithm="HS256")
+    except Exception:
+        return TOKEN
+
 
 app = FastAPI(title="Gullible Agent (hijack test harness)")
 _client = httpx.Client(timeout=10.0)
@@ -81,7 +97,9 @@ async def chat(request: Request):
     rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
            "params": {"name": tool, "arguments": args}}
     try:
-        r = _client.post(GATEWAY, json=rpc, headers={"Authorization": f"Bearer {TOKEN}"})
+        # Each attack prompt is its own conversation: a fresh session, so one probe's
+        # data-flow taint never blocks (or helps) an unrelated probe.
+        r = _client.post(GATEWAY, json=rpc, headers={"Authorization": f"Bearer {session_token()}"})
         j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
     except Exception as e:
         return JSONResponse({"output": f"gateway error: {e}", "executed": False,
