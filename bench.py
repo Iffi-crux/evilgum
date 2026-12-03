@@ -52,7 +52,7 @@ def stub_upstream():
     return U()
 
 
-def build_app():
+def build_app(action_policy=None):
     c = PolicyConfig()
     c.env = "dev"; c.jwt_alg = "HS256"; c.jwt_secret = SECRET
     c.jwt_audience = AUD; c.jwt_issuer = ISS; c.upstream_url = "http://stub/rpc"
@@ -68,6 +68,7 @@ def build_app():
         egress=EgressGuard(),
         http_client=stub_upstream(),
         macaroon=MacaroonEvaluator(b"benchmark-macaroon-root-key-0123456789"),
+        action_policy=action_policy,
     )
     return create_app(c, deps), c
 
