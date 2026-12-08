@@ -682,7 +682,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 body = json.loads(response.body) if response.body else {}
                 failed = response.status_code >= 400 or (isinstance(body, dict) and (
                     'error' in body or isinstance(body.get('result'), dict) and body['result'].get('isError') is True))
-                deps.audit.append({'outcome': 'inventory_response', 'tenant': principal.tenant_id,
+                await _audit_durable(deps.audit, {'outcome': 'inventory_response', 'tenant': principal.tenant_id,
                     'inventory_seq': request.state.inventory_event[1], 'failed': bool(failed),
                     'dispatched': request.state.inventory_dispatched})
                 # Synced SQLite writes run off the event loop (other requests keep flowing).
@@ -806,7 +806,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     if deps.safe_fetch is not None and deps.safe_fetch.handles(tool or '') else cfg.upstream_url,
                     mode=cfg.enforcement_mode)
                 request.state.inventory_event = event
-                deps.audit.append({'outcome': 'inventory_observed', 'tenant': principal.tenant_id,
+                await _audit_durable(deps.audit, {'outcome': 'inventory_observed', 'tenant': principal.tenant_id,
                     'inventory_seq': event[1]})
             except Exception:
                 return JSONResponse(fault(None, E_UPSTREAM, 'Inventory unavailable; request not forwarded.'), status_code=503)
@@ -953,7 +953,10 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if not standard_mcp or is_batch or OFF or SHADOW or deps.audit is None:
                 return JSONResponse(fault(None, E_ACTION, "Runtime security requires enforced single-call dispatch and audit."), status_code=400)
             try:
-                runtime_intent, gateway_attestation = deps.runtime_security.before_dispatch(principal, tool_calls[0], request.headers, deps.audit)
+                # Durable intent, ledger and lineage writes run off the event loop so
+                # concurrent requests share commits instead of waiting in line.
+                runtime_intent, gateway_attestation = await asyncio.to_thread(
+                    deps.runtime_security.before_dispatch, principal, tool_calls[0], request.headers, deps.audit)
             except ValueError:
                 return JSONResponse(fault(tool_calls[0].get("id"), E_ACTION, "Runtime authorization denied."))
             except Exception:
@@ -995,7 +998,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 if denied is not None: return denied
         if deps.inventory is not None:
             try:
-                deps.audit.append({'outcome': 'inventory_dispatch', 'tenant': principal.tenant_id,
+                await _audit_durable(deps.audit, {'outcome': 'inventory_dispatch', 'tenant': principal.tenant_id,
                     'inventory_seq': request.state.inventory_event[1]})
                 await asyncio.to_thread(deps.inventory.dispatch, request.state.inventory_event)
                 request.state.inventory_dispatched = True
@@ -1047,7 +1050,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if isinstance(exc, SafeFetchError):
                 if runtime_intent is not None:
                     try:
-                        deps.runtime_security.after_dispatch(runtime_intent, failed=True)
+                        await asyncio.to_thread(deps.runtime_security.after_dispatch, runtime_intent, failed=True)
                     except Exception:
                         logger.error("Runtime outcome storage failed after safe fetch denial")
                 record("deny_safe_fetch", principal,
@@ -1057,7 +1060,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     "Gateway safe fetch denied the response."))
             if runtime_intent is not None:
                 try:
-                    deps.runtime_security.after_dispatch(runtime_intent, failed=True)
+                    await asyncio.to_thread(deps.runtime_security.after_dispatch, runtime_intent, failed=True)
                 except Exception:
                     logger.error("Runtime outcome storage failed after dispatch")
                 return JSONResponse(fault(parsed.get("id"), E_UPSTREAM,
@@ -1078,7 +1081,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             except Exception:
                 if runtime_intent is not None:
                     try:
-                        deps.runtime_security.after_dispatch(runtime_intent, failed=True)
+                        await asyncio.to_thread(deps.runtime_security.after_dispatch, runtime_intent, failed=True)
                     except Exception:
                         logger.error("Runtime outcome storage failed after redaction failure")
                 record("deny_protection_output", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_UPSTREAM)
@@ -1096,7 +1099,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
 
         if runtime_intent is not None:
             try:
-                outcome_verified = deps.runtime_security.after_dispatch(runtime_intent, receipt=provider_receipts[0] if provider_receipts else None)
+                outcome_verified = await asyncio.to_thread(deps.runtime_security.after_dispatch, runtime_intent,
+                    receipt=provider_receipts[0] if provider_receipts else None)
             except Exception:
                 return JSONResponse(fault(parsed.get("id"), E_UPSTREAM,
                     "Outcome storage unavailable after dispatch. Execution may have occurred; do not automatically retry."), status_code=503)

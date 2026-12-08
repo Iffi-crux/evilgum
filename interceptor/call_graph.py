@@ -10,6 +10,7 @@ import time
 import uuid
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from interceptor import group_commit
 from interceptor.security_storage import ClosingConnection
 
 
@@ -51,9 +52,10 @@ class CallGraph:
             raise ValueError("call graph payload must be an object")
         parent_ids = sorted(set(parents))
         event_id, created = str(uuid.uuid4()), int(self.clock())
-        db = self._db()
-        try:
-            db.execute("BEGIN IMMEDIATE")
+
+        def write(db):
+            # Runs inside the shared transaction, after every write queued before it,
+            # so the previous hash is the chain head at commit time.
             previous = db.execute(
                 "SELECT event_hash FROM call_graph_events WHERE tenant=? AND intent_id=? ORDER BY seq DESC LIMIT 1",
                 (tenant, intent_id)).fetchone()
@@ -71,13 +73,9 @@ class CallGraph:
             db.execute("INSERT INTO call_graph_events(event_id,intent_id,tenant,kind,payload,parents,created,previous_hash,event_hash) VALUES(?,?,?,?,?,?,?,?,?)",
                        (event_id, intent_id, tenant, kind, json.dumps(payload, sort_keys=True, separators=(",", ":")),
                         json.dumps(parent_ids, separators=(",", ":")), created, previous_hash, event_hash))
-            db.commit()
             return event_id
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+
+        return group_commit.run(self.path, write)
 
     def _events(self, tenant: str, intent_id: str) -> list[dict]:
         with self._db() as db:

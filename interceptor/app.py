@@ -338,6 +338,15 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         worker_lock.acquire()
         session_reaper = None
         try:
+            # Blocking durable writes (intent ledger, call graph, inventory) run on
+            # worker threads and share commits; asyncio's default pool scales with
+            # the CPU count (6 threads on 2 vCPUs), which would cap that sharing.
+            from concurrent.futures import ThreadPoolExecutor
+            blocking_threads = int(os.environ.get("GATEWAY_BLOCKING_THREADS", "32"))
+            if not 4 <= blocking_threads <= 256:
+                raise RuntimeError("GATEWAY_BLOCKING_THREADS must be 4..256")
+            asyncio.get_running_loop().set_default_executor(
+                ThreadPoolExecutor(max_workers=blocking_threads, thread_name_prefix="gateway-blocking"))
             epoch_file = data_dir / "recovery.json"
             if not epoch_file.exists():
                 raise RuntimeError("Initialize a fresh data volume using python -m interceptor.recovery init; do not reuse old session tokens")
@@ -397,6 +406,10 @@ def build_production_app(*, verifier_factory=JwtVerifier):
                     deps.audit.close()
             except Exception:
                 logger.exception("Audit log did not close cleanly")
+            # Finish queued store writes and close their connections (folds the
+            # write-ahead logs into the database files) before releasing the lock.
+            from interceptor import group_commit
+            group_commit.close_all()
             worker_lock.close()
 
     app = create_app(cfg, deps, lifespan=lifespan)

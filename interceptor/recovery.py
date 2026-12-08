@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 import uuid
 import zipfile
@@ -38,6 +39,18 @@ def backup(data_dir, target, policy, pins):
     lock = SingleWorkerLock(data_dir)
     lock.acquire()
     try:
+        # A gateway that stopped without closing its databases (killed, crashed)
+        # can leave committed writes in the write-ahead log; fold them into the
+        # database files before copying the files' bytes.
+        for name in FILES:
+            if name.endswith(".db") and (data_dir / name).exists():
+                db = sqlite3.connect(data_dir / name, timeout=5)
+                try:
+                    busy = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                finally:
+                    db.close()
+                if busy:
+                    raise RuntimeError("Database " + name + " is busy; stop the gateway before a backup")
         payloads = {name: (data_dir / name).read_bytes() for name in FILES}
         for segment in _segments(str(data_dir / "audit.log.jsonl")):
             name = Path(segment).name

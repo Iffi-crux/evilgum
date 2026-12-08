@@ -2,6 +2,7 @@
 from __future__ import annotations
 import sqlite3, time
 from pathlib import Path
+from interceptor import group_commit
 from interceptor.security_storage import ClosingConnection
 
 TERMINAL={'COMPLETED','REJECTED','ROLLED_BACK'}
@@ -19,26 +20,27 @@ class OutcomeLedger:
         CREATE TABLE IF NOT EXISTS outcome_events(event_id TEXT PRIMARY KEY,intent_id TEXT,state TEXT,at INTEGER,detail TEXT);
         ''')
     def _db(self): return sqlite3.connect(self.path,timeout=5,factory=ClosingConnection)
+    # intend/apply share one durable commit with concurrent requests (group commit)
+    # and return only once their own write is committed.
     def intend(self,intent_id,tenant,coordinates):
         now=int(self.clock())
-        with self._db() as d: d.execute('INSERT INTO intents VALUES(?,?,?,?,?,?,NULL)',(intent_id,tenant,coordinates,'INTENDED',now,now))
+        group_commit.run(self.path,lambda d: d.execute('INSERT INTO intents VALUES(?,?,?,?,?,?,NULL)',
+            (intent_id,tenant,coordinates,'INTENDED',now,now)))
     def apply(self,event_id,intent_id,state,detail='',provider_receipt=None):
         if state not in TRANSITIONS: raise ValueError('invalid outcome state')
-        now=int(self.clock()); d=self._db()
-        try:
-            d.execute('BEGIN IMMEDIATE')
+        now=int(self.clock())
+        def write(d):
             prior=d.execute('SELECT intent_id,state,detail FROM outcome_events WHERE event_id=?',(event_id,)).fetchone()
             if prior:
-                d.rollback()
-                return 'DUPLICATE' if prior==(intent_id,state,detail) else 'CONFLICT'
+                return 'DUPLICATE' if tuple(prior)==(intent_id,state,detail) else 'CONFLICT'
             row=d.execute('SELECT state FROM intents WHERE id=?',(intent_id,)).fetchone()
-            if not row: d.rollback(); return 'ORPHAN'
+            if not row: return 'ORPHAN'
             old=row[0]
-            if state==old: d.execute('INSERT INTO outcome_events VALUES(?,?,?,?,?)',(event_id,intent_id,state,now,detail)); d.commit(); return old
-            if state not in TRANSITIONS[old]: d.rollback(); return 'INVALID_TRANSITION'
+            if state==old: d.execute('INSERT INTO outcome_events VALUES(?,?,?,?,?)',(event_id,intent_id,state,now,detail)); return old
+            if state not in TRANSITIONS[old]: return 'INVALID_TRANSITION'
             d.execute('INSERT INTO outcome_events VALUES(?,?,?,?,?)',(event_id,intent_id,state,now,detail))
-            d.execute('UPDATE intents SET state=?,updated=?,provider_receipt=COALESCE(?,provider_receipt) WHERE id=?',(state,now,provider_receipt,intent_id)); d.commit(); return state
-        finally: d.close()
+            d.execute('UPDATE intents SET state=?,updated=?,provider_receipt=COALESCE(?,provider_receipt) WHERE id=?',(state,now,provider_receipt,intent_id)); return state
+        return group_commit.run(self.path,write)
     def mark_stale_unknown(self,after_seconds):
         cutoff=int(self.clock())-after_seconds
         with self._db() as d:

@@ -5,6 +5,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from interceptor import group_commit
+
 KINDS={'agents':'agent','tools':'tool','actions':'action'}
 STATES={'OBSERVED','DISPATCH_INTENT','REJECTED','HANDLED_LOCALLY','RESPONSE_RETURNED','UNKNOWN_OUTCOME'}
 TABLES={'inventory_profile','inventory_tenants','inventory_events','inventory_entities'}
@@ -27,7 +29,9 @@ class InventoryStore:
         # requests once full (entity first/last-seen counts are kept in full).
         self.path,self.max_events,self.clock,self.rolling=str(path),max_events,clock,rolling is True
         Path(path).parent.mkdir(parents=True,exist_ok=True)
-        sqlite3.connect(path).close()
+        db=sqlite3.connect(path)
+        try:db.execute('PRAGMA journal_mode=WAL')   # one fsync per (group) commit; readers never wait
+        finally:db.close()
         with self.connect() as db:
             present={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if present & TABLES and not TABLES <= present:raise RuntimeError('Incomplete inventory state')
@@ -74,8 +78,7 @@ class InventoryStore:
             if value is not None:coordinate(value)
         if mode not in {'enforce','shadow'}:raise ValueError('Inventory requires enforce or shadow mode')
         now=int(self.clock())
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+        def write(db):
             self._check(db)
             row=db.execute('SELECT sequence FROM inventory_tenants WHERE tenant=?',(tenant,)).fetchone()
             seq=(row[0] if row else 0)+1
@@ -90,21 +93,27 @@ class InventoryStore:
                     db.execute('''INSERT INTO inventory_entities VALUES (?,?,?,?,?,1)
                         ON CONFLICT(tenant,kind,name) DO UPDATE SET last_seq=excluded.last_seq,
                         observations=inventory_entities.observations+1''',(tenant,kind,name,seq,seq))
-        return (tenant,seq)
+            return (tenant,seq)
+        # Shares one durable commit with concurrent requests; returns once committed.
+        return group_commit.run(self.path,write)
 
     def dispatch(self,event):
-        with self.connect() as db:
+        now=int(self.clock())
+        def write(db):
             self._check(db)
             if db.execute("UPDATE inventory_events SET status='DISPATCH_INTENT',updated_at=? WHERE tenant=? AND seq=? AND status='OBSERVED'",
-                          (int(self.clock()),*event)).rowcount!=1:raise RuntimeError('Inventory dispatch state mismatch')
+                          (now,*event)).rowcount!=1:raise RuntimeError('Inventory dispatch state mismatch')
+        group_commit.run(self.path,write)
 
     def complete(self,event,*,dispatched,failed):
         status=('UNKNOWN_OUTCOME' if failed else 'RESPONSE_RETURNED') if dispatched else ('REJECTED' if failed else 'HANDLED_LOCALLY')
         expected='DISPATCH_INTENT' if dispatched else 'OBSERVED'
-        with self.connect() as db:
+        now=int(self.clock())
+        def write(db):
             self._check(db)
             if db.execute('UPDATE inventory_events SET status=?,updated_at=? WHERE tenant=? AND seq=? AND status=?',
-                (status,int(self.clock()),*event,expected)).rowcount!=1:raise RuntimeError('Inventory completion state mismatch')
+                (status,now,*event,expected)).rowcount!=1:raise RuntimeError('Inventory completion state mismatch')
+        group_commit.run(self.path,write)
 
     def query(self,tenant,kind,*,after_seq=0,limit=50,agent=None,tool=None,action=None,status=None):
         coordinate(tenant)
