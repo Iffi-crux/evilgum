@@ -7,6 +7,7 @@ tenant and agent scoped; explicit denies win. Full arguments are never retained.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -65,6 +66,32 @@ def _path(value: Mapping[str, Any], dotted: str) -> Any:
     if not rendered or len(rendered) > 512:
         raise ActionPolicyError(f"policy field '{dotted}' is empty or too long")
     return rendered
+
+
+IDENTITY_PLACEHOLDER = re.compile(r"\{(user|claim:[A-Za-z0-9_:.\-/]{1,64})\}")
+
+
+def _glob_literal(value: str) -> str:
+    return "".join("[" + ch + "]" if ch in "*?[" else ch for ch in value)
+
+
+def bind_identity(pattern: str, identity: Mapping[str, str] | None) -> str | None:
+    """The pattern with {user} / {claim:<name>} replaced by the caller's values, matched literally.
+
+    None when the pattern names a value the caller does not carry (never a wildcard).
+    """
+    if "{" not in pattern:
+        return pattern
+    missing = []
+
+    def value(match):
+        found = (identity or {}).get(match.group(1))
+        if not isinstance(found, str) or not found:
+            missing.append(match.group(1))
+            return ""
+        return _glob_literal(found)
+    bound = IDENTITY_PLACEHOLDER.sub(value, pattern)
+    return None if missing else bound
 
 
 class ActionPolicyEngine:
@@ -188,7 +215,9 @@ class ActionPolicyEngine:
         action = str(binding["static_action"]) if "static_action" in binding else _path(arguments, binding["action_path"])
         return action, dict(sorted((name, _path(arguments, path)) for name, path in binding["resources"].items()))
 
-    def authorize(self, tenant: str, agent: str, tool: str, arguments: Any) -> ActionDecision:
+    def authorize(self, tenant: str, agent: str, tool: str, arguments: Any,
+                  identity: Mapping[str, str] | None = None) -> ActionDecision:
+        """identity: the caller's signed identity values ({user}, {claim:<name>} in patterns)."""
         if not self.enabled:
             return ActionDecision(True, "action policy disabled", policy_version=self.version)
         if not isinstance(arguments, Mapping):
@@ -205,8 +234,10 @@ class ActionPolicyEngine:
         applicable = [r for r in self.rules if fnmatchcase(tenant, r["tenant"])
                       and fnmatchcase(agent, r["agent"]) and fnmatchcase(tool, r["tool"])
                       and any(fnmatchcase(action, pattern) for pattern in r["actions"])]
-        denied = any(r["effect"] == "deny" and self._resource_match(resources, r["resources"]) for r in applicable)
-        allowed = any(r["effect"] == "allow" and self._resource_match(resources, r["resources"]) for r in applicable)
+        denied = any(r["effect"] == "deny" and self._resource_match(resources, r["resources"], identity, True)
+                     for r in applicable)
+        allowed = any(r["effect"] == "allow" and self._resource_match(resources, r["resources"], identity, False)
+                      for r in applicable)
         if denied:
             return ActionDecision(False, "explicit deny rule matched", action, resources, self.version)
         if allowed:
@@ -227,13 +258,26 @@ class ActionPolicyEngine:
         return ActionDecision(False, "no exact action/resource grant matched", action, resources, self.version)
 
     @staticmethod
-    def _resource_match(resources: tuple[tuple[str, str], ...], selectors: list[Mapping[str, Any]]) -> bool:
+    def _resource_match(resources: tuple[tuple[str, str], ...], selectors: list[Mapping[str, Any]],
+                        identity: Mapping[str, str] | None = None, missing: bool = False) -> bool:
+        """missing: the result when a pattern names identity the caller does not carry
+        (False for allow rules, True for deny rules: both fail closed)."""
         actual = dict(resources)
         for selector in selectors:
             if set(selector) != set(actual):
                 continue
-            if all(isinstance(pattern, str) and fnmatchcase(actual[name], pattern)
-                   for name, pattern in selector.items()):
+            matched = True
+            for name, pattern in selector.items():
+                bound = bind_identity(pattern, identity) if isinstance(pattern, str) else None
+                if bound is None:
+                    if isinstance(pattern, str) and missing:
+                        continue
+                    matched = False
+                    break
+                if not fnmatchcase(actual[name], bound):
+                    matched = False
+                    break
+            if matched:
                 return True
         return False
 

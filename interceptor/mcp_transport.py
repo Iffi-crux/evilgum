@@ -343,7 +343,7 @@ async def _forward_list(client, cfg, message, **options):
 
 
 async def _forward_once(client, cfg, message, *, protocol_version=LEGACY_VERSION,
-                        gateway_attestation=None, receipt_out=None, upstream_session=None,
+                        gateway_attestation=None, user_assertion=None, receipt_out=None, upstream_session=None,
                         allow_session_creation=False, session_out=None, size_out=None, approved=None):
     upstream_version = cfg.mcp_upstream_protocol_version
     outgoing = _bridge_request(message, protocol_version, upstream_version)
@@ -351,6 +351,9 @@ async def _forward_once(client, cfg, message, *, protocol_version=LEGACY_VERSION
                "MCP-Protocol-Version": upstream_version}
     if gateway_attestation is not None:
         headers["X-EvilGum-Attestation"] = gateway_attestation
+    if user_assertion is not None:
+        # Portal-signed identity of a public server's end user (never the user's own token).
+        headers["X-EvilGum-User"] = user_assertion
     if upstream_session is not None:
         headers['MCP-Session-Id'] = upstream_session
     if upstream_session is not None or allow_session_creation:

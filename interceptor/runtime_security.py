@@ -85,7 +85,8 @@ class RuntimeSecurity:
             self.revocation_coordinator.check_revocation(
                 principal.tenant_id, agent=principal.agent_id, session_id=session_id, tool=tool
             )
-        decision = self.policy.authorize(principal.tenant_id, principal.agent_id, tool, arguments)
+        decision = self.policy.authorize(principal.tenant_id, principal.agent_id, tool, arguments,
+                                         identity=getattr(principal, "identity", None))
         if not decision.allowed:
             raise ValueError("action denied")
         if self.approvals.is_revoked(principal.tenant_id, principal.agent_id, tool, session=session_id):

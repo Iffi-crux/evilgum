@@ -306,7 +306,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if tool is None:
                 binding = deps.workloads.authenticate(principal)
             else:
-                decision = deps.action_policy.authorize(principal.tenant_id, principal.agent_id, tool, arguments)
+                decision = deps.action_policy.authorize(principal.tenant_id, principal.agent_id, tool, arguments,
+                                                         identity=principal.identity)
                 binding = deps.workloads.authorize(principal, tool, decision)
             deps.audit.append({'outcome': 'workload_identity' if tool is None else 'workload_action_authorized',
                 'tenant': principal.tenant_id, 'agent': principal.agent_id,
@@ -630,7 +631,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if (binding.get("require_approval") or binding.get("require_delegation") or binding.get("require_workflow_approval") or "sensitive_data" in binding or "transaction_policy" in binding or "ci_scope" in binding or 'engagement_scope' in binding) and deps.runtime_security is None:
                 return fault(req_id, E_ACTION, "Required runtime security is unavailable.")
             decision = deps.action_policy.authorize(
-                principal.tenant_id, principal.agent_id, tool_name, arguments)
+                principal.tenant_id, principal.agent_id, tool_name, arguments, identity=principal.identity)
             if not decision.allowed:
                 record("deny_action", principal, tool_name, E_ACTION, decision.audit_detail())
                 d = blocks(fault(req_id, E_ACTION,
@@ -797,7 +798,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 action = version = None
                 if tool and deps.action_policy is not None and deps.action_policy.enabled:
                     decision = deps.action_policy.authorize(principal.tenant_id, principal.agent_id,
-                        tool, _params(element).get('arguments', {}))
+                        tool, _params(element).get('arguments', {}), identity=principal.identity)
                     if decision.allowed:
                         action, version = decision.action, deps.action_policy.version
                 event = await asyncio.to_thread(deps.inventory.begin, principal, method=element['method'], tool=tool,
@@ -1007,7 +1008,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             elif standard_mcp:
                 if deps.upstream_sessions is None:
                     rpc_resp = await forward_json(deps.http_client, cfg, parsed, protocol_version=protocol_version,
-                        gateway_attestation=gateway_attestation,
+                        gateway_attestation=gateway_attestation, user_assertion=principal.user_assertion or None,
                         receipt_out=provider_receipts if runtime_intent is not None else None,
                         approved=_approved_features(deps))
                 else:
@@ -1018,7 +1019,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         observed = []
                         try:
                             response = await forward_json(deps.http_client, cfg, parsed, protocol_version=protocol_version,
-                                gateway_attestation=gateway_attestation,
+                                gateway_attestation=gateway_attestation, user_assertion=principal.user_assertion or None,
                                 receipt_out=provider_receipts if runtime_intent is not None else None,
                                 upstream_session=sid, allow_session_creation=creating, session_out=observed,
                                 approved=_approved_features(deps))

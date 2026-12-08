@@ -18,10 +18,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 
 import jwt  # PyJWT
@@ -56,6 +57,11 @@ class Principal:
     workload_id: str = ""          # optional signed machine-workload binding
     workload_epoch: int = 0
     expires_at: int = 0
+    # Invisible gateway (end users of a public MCP server, signed by the portal):
+    # identity values the owner's rules may reference ({user}, {claim:<name>}) and
+    # the portal-signed user assertion relayed upstream as X-EvilGum-User.
+    identity: Dict[str, str] = field(default_factory=dict)
+    user_assertion: str = ""
 
     def has_scope(self, scope: str) -> bool:
         return scope in self.scopes
@@ -192,6 +198,7 @@ class JwtVerifier:
                     or any(not isinstance(payload.get(k), str) or not 1 <= len(payload[k]) <= 512
                            for k in ('sid', 'jti'))):
                 raise AuthError('invalid workload identity claims')
+        identity, user_assertion = _public_user_claims(payload)
         return Principal(
             agent_id=sub,
             scopes=scopes,
@@ -203,7 +210,27 @@ class JwtVerifier:
             workload_id=workload_id,
             workload_epoch=workload_epoch,
             expires_at=payload.get('exp') if type(payload.get('exp')) is int else 0,
+            identity=identity,
+            user_assertion=user_assertion,
         )
+
+
+_IDENTITY_KEY = re.compile(r"user|claim:[A-Za-z0-9_:.\-/]{1,64}")
+_IDENTITY_VALUE = re.compile(r"[^\x00-\x1f\x7f]{1,256}")
+_ASSERTION = re.compile(r"[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")
+
+
+def _public_user_claims(payload):
+    """eg_identity / eg_user from a verified token; anything malformed refuses the token."""
+    identity = payload.get("eg_identity", {})
+    if (not isinstance(identity, dict) or len(identity) > 16
+            or not all(isinstance(k, str) and _IDENTITY_KEY.fullmatch(k) and isinstance(v, str)
+                       and _IDENTITY_VALUE.fullmatch(v) for k, v in identity.items())):
+        raise AuthError("invalid identity claims")
+    assertion = payload.get("eg_user", "")
+    if not isinstance(assertion, str) or len(assertion) > 4096 or (assertion and not _ASSERTION.fullmatch(assertion)):
+        raise AuthError("invalid user assertion")
+    return dict(identity), assertion
 
 
 def _as_list(v) -> List[str]:
