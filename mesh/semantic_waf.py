@@ -129,6 +129,18 @@ class PresidioAnalyzer:
     documented as safe for concurrent calls, and the GIL leaves little to gain."""
     _engine = None
     _lock = threading.Lock()
+    # The default entities are all pattern recognizers (regex, checksums and the
+    # phonenumbers matcher). They need only spaCy's tokenizer: the trained pipes
+    # (tagging, lemmas, parse, named entities) feed context scoring and other
+    # entity types, and dominate spaCy's time and memory on long text.
+    PATTERN_ENTITIES = frozenset({"CREDIT_CARD", "US_SSN", "PHONE_NUMBER"})
+    UNUSED_PIPES = ("tok2vec", "tagger", "parser", "attribute_ruler", "lemmatizer", "ner")
+    # Long replies are analysed in overlapping windows so memory stays bounded
+    # by the window, not the reply (a 200 KB reply in one spaCy doc peaked at
+    # ~1.5 GB). The overlap is far longer than any of these entities plus its
+    # context words, so every match lies wholly inside at least one window.
+    CHUNK_CHARS = 8_192
+    OVERLAP_CHARS = 512
 
     def __init__(self, entities=("CREDIT_CARD", "US_SSN", "PHONE_NUMBER")):
         self.entities = list(entities)
@@ -139,13 +151,55 @@ class PresidioAnalyzer:
             from presidio_analyzer.nlp_engine import NlpEngineProvider
             provider = NlpEngineProvider(nlp_configuration={"nlp_engine_name": "spacy",
                 "models": [{"lang_code": "en", "model_name": "en_core_web_sm"}]})
-            PresidioAnalyzer._engine = AnalyzerEngine(nlp_engine=provider.create_engine(), supported_languages=["en"])
+            nlp_engine = provider.create_engine()
+            options = {}
+            if set(self.entities) <= self.PATTERN_ENTITIES:
+                for nlp in (getattr(nlp_engine, "nlp", None) or {}).values():
+                    nlp.select_pipes(disable=[p for p in self.UNUSED_PIPES if p in nlp.pipe_names])
+                # Context words only raise a match's confidence score. Every
+                # match is redacted whatever its score (threshold 0), so the
+                # enhancer -- which rescans the text once per match -- is skipped.
+                from presidio_analyzer.context_aware_enhancers import ContextAwareEnhancer
+
+                class _ScoreOnlyEnhancerSkipped(ContextAwareEnhancer):
+                    def __init__(self):
+                        super().__init__(context_similarity_factor=0, min_score_with_context_similarity=0,
+                                         context_prefix_count=0, context_suffix_count=0)
+
+                    def enhance_using_context(self, text, raw_results, nlp_artifacts, recognizers, context=None):
+                        return raw_results
+
+                options["context_aware_enhancer"] = _ScoreOnlyEnhancerSkipped()
+            PresidioAnalyzer._engine = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"],
+                                                      default_score_threshold=0, **options)
         return PresidioAnalyzer._engine
 
+    @classmethod
+    def windows(cls, text: str):
+        """(offset, chunk) pairs covering text, cut at whitespace where possible."""
+        if len(text) <= cls.CHUNK_CHARS:
+            yield 0, text
+            return
+        start = 0
+        while start < len(text):
+            end = min(start + cls.CHUNK_CHARS, len(text))
+            if end < len(text):
+                cut = text.rfind(" ", start + cls.CHUNK_CHARS // 2, end)
+                if cut > start:
+                    end = cut
+            yield start, text[start:end]
+            if end >= len(text):
+                return
+            start = max(end - cls.OVERLAP_CHARS, start + 1)
+
     def find(self, text: str) -> list[PiiSpan]:
+        found = set()
         with PresidioAnalyzer._lock:
-            res = self._get().analyze(text=text, entities=self.entities, language="en")
-        return [PiiSpan(r.entity_type, r.start, r.end) for r in res]
+            engine = self._get()
+            for offset, chunk in self.windows(text):
+                for r in engine.analyze(text=chunk, entities=self.entities, language="en"):
+                    found.add((r.entity_type, offset + r.start, offset + r.end))
+        return [PiiSpan(kind, start, end) for kind, start, end in sorted(found, key=lambda s: (s[1], s[2], s[0]))]
 
 
 DEFAULT_DLP_MAX_BYTES = 262_144
