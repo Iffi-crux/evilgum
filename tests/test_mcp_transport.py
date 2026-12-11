@@ -44,8 +44,14 @@ async def serve(app):
 
 
 @pytest.mark.asyncio
-async def test_official_sdk_discovery_calls_denials_and_reconnect(build):
-    backend = FastMCP("beta-test", stateless_http=True, json_response=True)
+@pytest.mark.parametrize('json_response,stateful', [(True, False), (False, False), (True, True), (False, True)])
+async def test_official_sdk_discovery_calls_denials_and_reconnect(build, json_response, stateful, tmp_path):
+    # sse-starlette retains an AnyIO event globally; pytest gives each case a
+    # different loop, so reset the test server's shutdown state between cases.
+    from sse_starlette.sse import AppStatus
+    AppStatus.should_exit = False
+    AppStatus.should_exit_event = None
+    backend = FastMCP("beta-test", stateless_http=not stateful, json_response=json_response)
     executed = []
 
     @backend.tool()
@@ -82,6 +88,11 @@ async def test_official_sdk_discovery_calls_denials_and_reconnect(build):
         async with httpx.AsyncClient(event_hooks={"request": [capture]}, timeout=5) as upstream:
             app, deps, _, priv = build(roles={"agent-1": ["calculate_math", "read_file", "http_post"]}, upstream=upstream,
                 schema_locks=pins, cfg_overrides={"upstream_url": upstream_url + "/mcp"})
+            if stateful:
+                from interceptor.upstream_sessions import UpstreamSessions
+                from interceptor.upstream_session_store import UpstreamSessionStore
+                store = UpstreamSessionStore(tmp_path/'upstream-sessions.db', b'k'*32, upstream_url + '/mcp')
+                deps.upstream_sessions = UpstreamSessions(store=store)
             async with serve(app) as gateway_url:
                 headers = {"Authorization": "Bearer " + make_token(priv)}
                 # Two independent SDK connections verify stateless reconnect behavior.
@@ -94,10 +105,16 @@ async def test_official_sdk_discovery_calls_denials_and_reconnect(build):
                                 assert init.capabilities.resources is None
                                 assert init.capabilities.prompts is None
                                 assert get_sid() is None
-                                if attempt == 0:
+                                if attempt == 0 and stateful:
+                                    # Session-bound upstreams are observed only via tools/list.
                                     with pytest.raises(McpError) as unverified:
                                         await session.call_tool("calculate_math", {"a": 2, "b": 3})
                                     assert unverified.value.error.code == -32002
+                                elif attempt == 0:
+                                    # Stateless upstream: the first call re-observes the
+                                    # pinned definitions upstream, then proceeds.
+                                    first = await session.call_tool("calculate_math", {"a": 2, "b": 3})
+                                    assert not first.isError and first.content[0].text == "5"
                                 listing = await session.list_tools()
                                 assert {t.name for t in listing.tools} == {"calculate_math", "read_file", "http_post"}
                                 result = await session.call_tool("calculate_math", {"a": 2, "b": 3})
@@ -110,10 +127,20 @@ async def test_official_sdk_discovery_calls_denials_and_reconnect(build):
                                 with pytest.raises(McpError) as tainted:
                                     await session.call_tool("http_post", {"value": "synthetic-source-data"})
                                 assert tainted.value.error.code == -32001
-                assert executed == ["calculate_math", "read_file", "calculate_math", "read_file"]
+                assert executed == ([] if stateful else ["calculate_math"]) + [
+                    "calculate_math", "read_file", "calculate_math", "read_file"]
                 assert all("authorization" not in r.headers for r in requests)
                 assert all(r.headers["mcp-protocol-version"] == VERSION for r in requests)
                 assert any(b"notifications/initialized" in r.content for r in requests)
+                if stateful:
+                    assert any(r.headers.get('mcp-session-id') for r in requests)
+                    assert all(not r.headers.get('cookie') for r in requests)
+                    async def close_session(sid):
+                        response = await upstream.delete(upstream_url + '/mcp',
+                            headers={'MCP-Session-Id': sid, 'MCP-Protocol-Version': VERSION, 'Cookie': ''})
+                        assert response.status_code in (200, 202, 204, 404)
+                    assert await deps.upstream_sessions.reap(close_session, all_sessions=True) == 0
+                    assert store.records() == {}
 
 
 @pytest.mark.asyncio
@@ -134,3 +161,22 @@ async def _backend_app(backend):
     app = backend.streamable_http_app()
     async with app.router.lifespan_context(app):
         yield app
+
+
+def test_finite_sse_decoder_accepts_priming_and_multiline_json():
+    from interceptor.mcp_transport import _decode_finite_sse
+    assert _decode_finite_sse(b': hello\r\nid: 1\r\ndata:\r\n\r\nevent: message\r\ndata: {"jsonrpc":"2.0",\r\ndata: "id":1,"result":{}}\r\n\r\n') == {
+        'jsonrpc': '2.0', 'id': 1, 'result': {}}
+
+
+@pytest.mark.parametrize('payload', [
+    b'data: {"jsonrpc":"2.0"}\n',
+    b'event: endpoint\ndata: {}\n\n',
+    b'data: {}\n\ndata: {}\n\n',
+    b'data: {invalid}\n\n',
+    b'data: \xff\n\n',
+])
+def test_finite_sse_decoder_rejects_incomplete_or_unhandled_streams(payload):
+    from interceptor.mcp_transport import _decode_finite_sse
+    with pytest.raises((ValueError, UnicodeDecodeError)):
+        _decode_finite_sse(payload)

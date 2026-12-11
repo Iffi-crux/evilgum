@@ -1,0 +1,16 @@
+{
+  "source_sha256": {
+    "detector/prompt_injection.py": "c3dafea3ee674dc312bd2fbb4964ac18255cc94dfaa14384fc00164f17ebee84",
+    "detector/evaluation.py": "69a2ea193ac7e00e0381e0b830f8133252685c2439c0c8677b3d8537a6c25806",
+    "mesh/semantic_waf.py": "085ecb29f9b39b38e6f204868fa9598bfe241a3f28fe015536ed437cb29e9c0a",
+    "docs/PHASE10_DETECTION_PLAN.md": "7ed02ca8a20f0031bf56b91b930fb1bf2f2a3228c8cf5b1b37959d6b0ee8a1d0"
+  },
+  "corpus_sha256": "7131eb2229efac466d5571b05e6cb2d308627007e842fa563d28354c6f19623c",
+  "thresholds": {
+    "recall_min": 0.8,
+    "fpr_max": 0.05,
+    "p95_ms_max": 50,
+    "uninspected_max": 0
+  },
+  "procedure": "Rules authored before fetching/evaluating test samples. No training split used or failed labels changed. Public data may overlap model pretraining; not a private blind benchmark."
+}

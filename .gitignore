@@ -44,5 +44,10 @@ Thumbs.db
 # Release builds and disposable installation checks
 dist/
 build/
+.staging-work/
+.phase01-venv/
 .release-work/
+.phase04-*/
+.phase09-*/
+.phase10-*/
 !release/*.example

@@ -6,3 +6,9 @@
 *.lock text eol=lf
 *.in text eol=lf
 Dockerfile text eol=lf
+# Frozen experiment fixtures are hashed byte-for-byte: same bytes on every platform.
+tests/fixtures/phase10_compact_model_manifest.json text eol=lf
+tests/fixtures/phase10_model_manifest.json text eol=lf
+# Byte-exact on every platform: hashed fixtures and CI data must not gain CRLF
+# on Windows checkouts (it broke the known-failures match and fixture digests).
+tests/fixtures/** text eol=lf
