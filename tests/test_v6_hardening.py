@@ -254,7 +254,12 @@ def test_ag07_schema_drift_blocked(build):
     tok = make_token(priv, sub="agent-1")
     with TestClient(app) as c:
         r = call(c, tok, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert r.json()["error"]["code"] == -32002
+        # The drifted tool is hidden and quarantined; calling it is refused.
+        assert r.json()["result"]["tools"] == []
+        called = call(c, tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                               "params": {"name": "read_file", "arguments": {}}})
+        assert called.json()["error"]["code"] == -32002
+    assert "read_file" in deps.schema_lock.quarantined
 
 
 def test_ag07_unpinned_tool_blocked_when_enforcing(build):

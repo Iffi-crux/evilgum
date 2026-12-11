@@ -171,7 +171,8 @@ def test_sch04_description_poisoning_blocked(build):
     tok = make_token(priv, sub="agent-1")
     with TestClient(app) as c:
         r = call(c, tok, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert r.json()["error"]["code"] == -32002
+    # The poisoned tool is hidden and quarantined; it can never be called.
+    assert r.json()["result"]["tools"] == [] and "read_file" in deps.schema_lock.quarantined
 
 
 def test_sch05_hash_stable_under_key_reorder():
@@ -188,7 +189,7 @@ def test_sch07_removed_readded_different_schema_blocked(build):
     tok = make_token(priv, sub="agent-1")
     with TestClient(app) as c:
         r = call(c, tok, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert r.json()["error"]["code"] == -32002
+    assert r.json()["result"]["tools"] == [] and "t" in deps.schema_lock.quarantined
 
 
 # ============ S5 · WAF / ingress (T-WAF) ============

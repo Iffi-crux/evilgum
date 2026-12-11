@@ -1351,8 +1351,11 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
             if not verdict.ok and getattr(verdict, "hidden", False):
                 continue  # offered upstream but never approved: hidden, not drift
             if not verdict.ok:
+                # Drift of an approved tool: it is quarantined (every call is refused
+                # until an operator re-approves it) and hidden from the listing. The
+                # other approved tools keep working, so one changed upstream tool
+                # does not take the whole workspace down.
                 dispatch_alert("SchemaDriftRugPull", verdict.reason)
-                denial = fault(rpc_resp.get("id"), E_SCHEMA, f"ANTI_GRAVITY_INTERCEPT: {verdict.reason}")
                 continue
             filtered.append(tool)
         if denial is not None:

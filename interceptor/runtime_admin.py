@@ -283,6 +283,16 @@ def create_runtime_admin(deps):
         service.approvals.emergency_revoke(principal.tenant_id, data["kind"], value)
         return reply({"status": "containment_active", "kind": data["kind"], "value": value})
 
+    @router.get("/quarantine")
+    async def list_quarantine(request: Request):
+        # Approved definitions that changed upstream: hidden from tools/list and
+        # refused on every call until an operator reviews and re-approves them.
+        lock = getattr(deps, "schema_lock", None)
+        names = sorted(getattr(lock, "quarantined", ()) or ())
+        tools = [n for n in names if ":" not in n]
+        other = [n for n in names if ":" in n]  # prompt:, resource:, resource-template:
+        return reply({"tools": tools, "other": other})
+
     @router.get("/containment")
     async def list_containment(request: Request):
         service = runtime(); principal = request.state.principal

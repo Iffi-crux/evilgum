@@ -35,12 +35,14 @@ def test_pin_requires_observation_and_drift_stays_quarantined(build):
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"content": []}}
         assert "result" in post(client, priv, CALL).json()
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{**TOOL, "description": "Changed"}]}}
-        assert post(client, priv, listing).json()["error"]["code"] == -32002
+        assert post(client, priv, listing).json()["result"]["tools"] == []   # drifted: hidden
         upstream.called = False
         assert post(client, priv, CALL).json()["error"]["code"] == -32002
         assert not upstream.called
+        # Quarantine holds even when the upstream reverts, until an operator re-approves.
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL]}}
-        assert post(client, priv, listing).json()["error"]["code"] == -32002
+        assert post(client, priv, listing).json()["result"]["tools"] == []
+        assert post(client, priv, CALL).json()["error"]["code"] == -32002
 
 # resources/list|templates/list|read and prompts/list|get are mediated by approval
 # pins (tests/test_resources_prompts.py); everything else stays outside.
@@ -140,6 +142,7 @@ def test_unapproved_unpinned_upstream_tool_is_hidden_without_breaking_listing(bu
         hidden = {**CALL, "params": {"name": "read_internal_note", "arguments": {}}}
         assert "error" in post(client, priv, hidden).json()
         assert not upstream.called
-        # An approved tool that drifts still fails the whole listing closed.
+        # An approved tool that drifts is hidden and quarantined, never listed or called.
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{**TOOL, "description": "Changed"}, extra]}}
-        assert post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["error"]["code"] == -32002
+        assert post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["result"]["tools"] == []
+        assert "read_file" in deps.schema_lock.quarantined

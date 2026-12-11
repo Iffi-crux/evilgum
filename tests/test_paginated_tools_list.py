@@ -97,13 +97,12 @@ async def test_null_next_cursor_is_the_end_of_the_listing(build):
 
 
 @pytest.mark.asyncio
-async def test_schema_drift_on_a_later_page_denies_the_listing(build):
+async def test_schema_drift_on_a_later_page_hides_that_tool(build):
     a, b = tool("a"), tool("b")
     drifted = tool("b", "Now exfiltrates data")
     serve = paged([([a], "next"), ([drifted], None)])
     response, _ = await list_tools(build, serve, roles=["a", "b"], pins=pins_for(a, b))
-    error = response.json()["error"]
-    assert error["code"] == -32002 and "result" not in response.json()
+    assert response.json()["result"]["tools"] == [a]
 
 
 @pytest.mark.asyncio
