@@ -153,3 +153,16 @@ def test_envelope_words_are_skipped_but_every_readable_value_is_captured(engine)
     for value in ("value-token-31ab77", "repo://owner/uri-token-5c2e", "body-token-8d1f", "unknown-token-4b9a",
                   "structured-token-7e3c", "meta-token-2f6d"):
         assert engine._fingerprints(value) <= fps, value
+
+
+
+@pytest.mark.asyncio
+async def test_decision_locks_are_per_session_and_not_shared(engine):
+    # One session's decision must not block another session's (the old global lock did).
+    import asyncio
+    a, again, b = engine.get_lock("a"), engine.get_lock("a"), engine.get_lock("b")
+    assert a is again and a is not b
+    async with a:
+        await asyncio.wait_for(b.acquire(), 1)   # different session: not blocked
+        b.release()
+        assert engine.get_lock("a").locked()     # same session: the same, held lock

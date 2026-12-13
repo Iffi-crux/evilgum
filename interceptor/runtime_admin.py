@@ -38,8 +38,10 @@ def create_runtime_admin(deps):
 
     def audit(principal, operation, target):
         try:
-            deps.audit.append(dict(outcome=operation, tenant=principal.tenant_id,
-                agent=principal.agent_id, target=target))
+            event = dict(outcome=operation, tenant=principal.tenant_id, agent=principal.agent_id, target=target)
+            if getattr(principal, "actor", ""):
+                event["actor"] = principal.actor   # the named person behind a portal admin change
+            deps.audit.append(event)
         except Exception:
             raise HTTPException(503, "Audit unavailable; no operator mutation performed")
 

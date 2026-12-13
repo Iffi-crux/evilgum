@@ -75,3 +75,32 @@ async def test_operator_delegation_issue_and_tenant_scoped_revocation(build,runt
             assert (await client.post('/admin/security/delegations/'+ident+'/revoke',headers=headers,json={})).status_code==200
         with pytest.raises(ValueError,match='revoked'): runtime.delegations.verify(own['token'])
         assert runtime.delegations.verify(foreign)['tenant']=='other'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor,status", [("alice@example.com", 200), ("", 200), ("bad\nactor", 401), ("x" * 257, 401)])
+async def test_admin_audit_names_the_person_behind_a_portal_change(build, runtime, actor, status):
+    # The hosted portal signs admin tokens as 'portal-admin'; eg_actor names the signed-in person.
+    import jwt as _jwt, time as _time
+    from tests.conftest import AUD, ISS
+    events = []
+    class Audit:
+        def append(self, event): events.append(event)
+    app, deps, _, priv = build(audit=Audit())
+    deps.runtime_security = runtime; deps.action_policy = runtime.policy
+    now = int(_time.time())
+    claims = {"sub": "portal-admin", "scope": "mcp.admin", "sid": "s", "iat": now, "exp": now + 60,
+              "aud": AUD, "iss": ISS, "jti": "j"}
+    if actor:
+        claims["eg_actor"] = actor
+    headers = {"Authorization": "Bearer " + _jwt.encode(claims, priv, algorithm="RS256")}
+    body = dict(agent="agent-1", tool="calculate_math", arguments={"workspace": "test", "a": 2, "b": 3})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/admin/security/approvals", headers=headers, json=body)
+    assert response.status_code == status
+    issued = [e for e in events if e.get("outcome") == "operator_issue_approval"]
+    if status == 200:
+        assert len(issued) == 1 and issued[0]["agent"] == "portal-admin"
+        assert issued[0].get("actor", "") == actor
+    else:
+        assert not issued

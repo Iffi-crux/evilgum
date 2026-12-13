@@ -18,6 +18,11 @@ from interceptor.ci_adapter import validate_ci_scope, validate_ci_arguments, FIE
 from interceptor.engagement_scope import validate_scope, enforce_scope, FIELDS as ENGAGEMENT_FIELDS
 
 
+# Ingress WAF rule categories a tool may be exempted from (mesh.semantic_waf.RULE_CATEGORIES).
+WAF_CATEGORIES = frozenset({"shell", "traversal", "sql", "xss", "ssrf", "template"})
+MAX_WAF_EXEMPT_TOOLS = 256
+
+
 class ActionPolicyError(ValueError):
     pass
 
@@ -103,6 +108,7 @@ class ActionPolicyEngine:
         self.version = str(document.get("version", "unversioned"))
         self.bindings = document.get("bindings", {}) or {}
         self.rules = document.get("rules", []) or []
+        self.waf_exemptions = document.get("waf_exemptions", {}) or {}
         self._validate()
 
     @classmethod
@@ -169,6 +175,16 @@ class ActionPolicyEngine:
                 raise ActionPolicyError(f"binding '{tool}' has invalid resource paths")
             if any(v.startswith("=") and not 2 <= len(v) <= 129 for v in resources.values()):
                 raise ActionPolicyError(f"binding '{tool}' has an empty or too long literal resource")
+        if not isinstance(self.waf_exemptions, Mapping) or len(self.waf_exemptions) > MAX_WAF_EXEMPT_TOOLS:
+            raise ActionPolicyError("waf_exemptions must be an object of at most 256 tools")
+        for tool, categories in self.waf_exemptions.items():
+            # Exact tool names only: no wildcard can switch a category off for every tool.
+            if not isinstance(tool, str) or not tool or len(tool) > 256 or "*" in tool:
+                raise ActionPolicyError("waf_exemptions keys must be exact tool names")
+            if (not isinstance(categories, list) or not categories or len(set(categories)) != len(categories)
+                    or not all(isinstance(c, str) and c in WAF_CATEGORIES for c in categories)):
+                raise ActionPolicyError(f"waf_exemptions for '{tool}' must list categories from: "
+                                        + ", ".join(sorted(WAF_CATEGORIES)))
         for rule in self.rules:
             if not isinstance(rule, Mapping) or rule.get("effect") not in {"allow", "deny"}:
                 raise ActionPolicyError("each rule requires effect allow or deny")
@@ -188,8 +204,15 @@ class ActionPolicyEngine:
 
     def document(self) -> dict[str, Any]:
         """The current policy as a plain document (what replace() accepts)."""
-        return json.loads(json.dumps({"enabled": self.enabled, "version": self.version,
-                                      "bindings": self.bindings, "rules": self.rules}))
+        document = {"enabled": self.enabled, "version": self.version, "bindings": self.bindings, "rules": self.rules}
+        if self.waf_exemptions:
+            document["waf_exemptions"] = self.waf_exemptions
+        return json.loads(json.dumps(document))
+
+    def waf_skip(self, tool: str) -> frozenset:
+        """Ingress WAF categories this policy exempts for exactly this tool."""
+        exemptions = self.waf_exemptions
+        return frozenset(exemptions.get(tool, ())) if isinstance(tool, str) and exemptions else frozenset()
 
     def replace(self, document: Mapping[str, Any]) -> None:
         """Swap in a validated policy, in place.
@@ -201,7 +224,8 @@ class ActionPolicyEngine:
         fresh = ActionPolicyEngine(json.loads(json.dumps(document)))
         # One dict update: readers see the old or the new policy, never a mix.
         self.__dict__.update({"enabled": fresh.enabled, "version": fresh.version,
-                              "bindings": fresh.bindings, "rules": fresh.rules})
+                              "bindings": fresh.bindings, "rules": fresh.rules,
+                              "waf_exemptions": fresh.waf_exemptions})
 
     def coordinates(self, tool: str, arguments: Any) -> tuple[str, dict[str, str]]:
         """The action and named resources a bound tool call addresses.

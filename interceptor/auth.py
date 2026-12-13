@@ -62,6 +62,9 @@ class Principal:
     # the portal-signed user assertion relayed upstream as X-EvilGum-User.
     identity: Dict[str, str] = field(default_factory=dict)
     user_assertion: str = ""
+    # The person behind an admin change made through the hosted portal (eg_actor claim
+    # of a portal-signed admin token); recorded in the audit next to agent_id.
+    actor: str = ""
 
     def has_scope(self, scope: str) -> bool:
         return scope in self.scopes
@@ -199,6 +202,9 @@ class JwtVerifier:
                            for k in ('sid', 'jti'))):
                 raise AuthError('invalid workload identity claims')
         identity, user_assertion = _public_user_claims(payload)
+        actor = payload.get("eg_actor", "")
+        if not isinstance(actor, str) or len(actor) > 256 or (actor and not _IDENTITY_VALUE.fullmatch(actor)):
+            raise AuthError("invalid actor claim")
         return Principal(
             agent_id=sub,
             scopes=scopes,
@@ -212,6 +218,7 @@ class JwtVerifier:
             expires_at=payload.get('exp') if type(payload.get('exp')) is int else 0,
             identity=identity,
             user_assertion=user_assertion,
+            actor=actor,
         )
 
 

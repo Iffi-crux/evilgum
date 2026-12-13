@@ -1,15 +1,24 @@
-# EvilGum — high-availability topology.
+# EvilGum - multi-replica topology (EXPERIMENTAL; not a production HA setup).
 #
-# Multiple stateless gateway replicas behind an nginx load balancer, sharing one
-# Redis for taint + rate-limit state. Any replica can serve any request; a dead
-# replica is pulled from rotation by its /readyz probe.
+# Several gateway replicas behind nginx. Read this before using it:
 #
+# * Each replica keeps its own durable security state (taint, approvals,
+#   inventory) in a local SQLite database under its own data directory, locked
+#   to that one process. Replicas do NOT share it; Redis here is only the rate
+#   limiter. nginx therefore sends each bearer token to the same replica
+#   (consistent hash), so one session's taint decisions stay on one replica.
+# * If a replica dies, its sessions move to another replica that has never seen
+#   them, so taint recorded on the dead replica is lost for those sessions.
+#   That is fail-OPEN for data-flow control, which is why this file is for
+#   availability testing in shadow mode only. Production stays one process per
+#   workspace until state moves to a shared, replicated store.
+# * Each replica writes its own hash-chained audit log in its own data
+#   directory (a shared file would fork the chain). Forward every replica's
+#   audit to your SIEM.
+#
+#   MACAROON_ROOT_KEY=<32+ random bytes> UPSTREAM_MCP_URL=https://your-mcp/mcp \
 #   docker compose -f docker-compose.ha.yml up -d --scale gateway=3
 #
-# Scale `gateway` freely — the replicas hold no per-request state in memory.
-# The one stateful piece is the audit log (see docs/HA_AND_OBSERVABILITY.md):
-# here every replica writes to a shared volume; in production forward it to your
-# SIEM instead.
 services:
   redis:
     image: redis:7-alpine
@@ -26,17 +35,18 @@ services:
   gateway:
     build: .
     environment:
-      GATEWAY_ENV: prod
+      # prod refuses shadow mode; this topology is for shadow-mode availability tests.
+      GATEWAY_ENV: ${GATEWAY_ENV:-dev}
       REDIS_URL: redis://redis:6379/0
       GATEWAY_JWT_ALG: RS256
       # Provide the IdP public key or JWKS URL via your secret manager:
       # GATEWAY_JWT_PUBLIC_KEY / GATEWAY_JWT_JWKS_URL
-      GATEWAY_ENFORCEMENT_MODE: ${GATEWAY_ENFORCEMENT_MODE:-shadow}   # start in shadow, flip to enforce
+      GATEWAY_ENFORCEMENT_MODE: ${GATEWAY_ENFORCEMENT_MODE:-shadow}
+      MACAROON_ROOT_KEY: ${MACAROON_ROOT_KEY:?set MACAROON_ROOT_KEY to at least 32 random bytes}
       GATEWAY_METRICS_ENABLED: "true"
-      AUDIT_LOG_PATH: /var/log/evilgum/audit.log.jsonl
-      UPSTREAM_URL: ${UPSTREAM_URL:-https://mock-mcp-backend:9090/rpc}
-    volumes:
-      - audit-log:/var/log/evilgum
+      # Per-replica data directory (state lock + its own audit chain); never shared.
+      EVILGUM_DATA_DIR: /app/data
+      UPSTREAM_MCP_URL: ${UPSTREAM_MCP_URL:?set UPSTREAM_MCP_URL to your MCP server}
     depends_on:
       redis:
         condition: service_healthy
@@ -63,4 +73,3 @@ services:
 
 volumes:
   redis-data:
-  audit-log:

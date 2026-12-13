@@ -16,6 +16,7 @@ import logging
 import sqlite3
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -299,7 +300,9 @@ class DurableTaintEngine(TaintEngine):
     Coarse mode keeps session marks; value mode keeps fingerprints of every
     source output so a later sink is denied only when it carries that data.
     A new conversation needs a fresh trusted IdP session claim. The supported
-    deployment has one process, which serializes decisions before forwarding.
+    deployment has one process, which serializes each session's decisions
+    before forwarding (one lock per session: taint state is per session, so
+    different sessions never wait on each other's decisions).
     All SQLite work runs on the state's dedicated thread, in call order.
     """
     def __init__(self, cfg, state, redis_client=None, *, prune_interval=PRUNE_INTERVAL_SECONDS):
@@ -307,13 +310,17 @@ class DurableTaintEngine(TaintEngine):
             raise ValueError("Durable production policy requires coarse or value taint mode")
         super().__init__(cfg, redis_client)
         self.state = state
-        self._decision_lock = asyncio.Lock()
+        # Held by whoever is deciding; dropped automatically when no caller references it.
+        self._decision_locks = weakref.WeakValueDictionary()
         self.prune_interval = prune_interval
         self._last_prune = time.monotonic()
         self._prune_task = None
 
     def get_lock(self, session_id):
-        return self._decision_lock
+        lock = self._decision_locks.get(session_id)
+        if lock is None:
+            lock = self._decision_locks[session_id] = asyncio.Lock()
+        return lock
 
     async def get_level(self, session_id):
         self._maybe_prune()

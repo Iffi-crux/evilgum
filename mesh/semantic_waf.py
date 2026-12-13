@@ -211,38 +211,48 @@ class _Withheld(Exception):
 
 
 class SemanticWaf:
-    # Ingress: unambiguous injection / destructive command signatures.
-    MALICIOUS = [
-        # --- command / shell injection ---
-        re.compile(r"(?i)\brm\s+-rf\b"),
-        re.compile(r"\$\([^)]*\)"),                          # $(cmd) substitution
-        re.compile(r"`[^`]+`"),                              # `cmd` backticks
-        re.compile(r"(?i)\|\s*(?:nc|bash|sh|curl|wget|python)\b"),  # pipe to a shell/net tool
-        re.compile(r"(?i)&&\s*(?:rm|cat|whoami|reboot|curl|wget|nc)\b"),
-        re.compile(r"(?i);\s*(?:rm|cat|curl|wget|nc|bash|sh|reboot)\b"),
-        re.compile(r"(?i)\b(?:whoami|reboot|nslookup)\b"),
-        re.compile(r"(?i)\bcurl\b[^\n]*(?:\s|=)-d(?:\s|$|=)"),
-        re.compile(r"(?i)\bwget\b[^\n]*\bhttp"),
-        # --- path traversal / sensitive files ---
-        re.compile(r"(?i)/etc/(?:passwd|shadow)"),
-        re.compile(r"\.\.[\\/]"),                            # ../ or ..\  traversal
-        # --- SQL injection ---
-        re.compile(r"(?i)\bDROP\s+TABLE\b"),
-        re.compile(r"(?i)\bUNION\s+SELECT\b"),
-        re.compile(r"(?i)'\s*OR\s*'?\d"),                    # ' OR '1 / ' OR 1
-        re.compile(r"'\s*--"),                               # admin'--
-        # --- XSS ---
-        re.compile(r"(?i)<\s*script\b[^>]*>[^<]+<\s*/\s*script\s*>"),
-        re.compile(r"(?i)\bon(?:error|load|click|mouseover)\s*="),
-        re.compile(r"(?i)javascript:"),
-        # --- SSRF (cloud metadata / loopback) ---
-        re.compile(r"169\.254\.169\.254"),
-        re.compile(r"(?i)://(?:localhost|127\.0\.0\.1|\[::1\])"),
-        # --- template / expression / log4j injection ---
-        re.compile(r"\$\{jndi:"),
-        re.compile(r"\{\{.*?\}\}"),
-        re.compile(r"#\{.*?\}"),
-    ]
+    # Ingress: unambiguous injection / destructive command signatures, by category.
+    # A tool whose job is to take such input (a SQL console, a shell runner, an
+    # HTML editor) can be exempted from one category in the action policy's
+    # "waf_exemptions"; the prompt-injection detector is never exemptible.
+    RULE_CATEGORIES = {
+        "shell": [
+            re.compile(r"(?i)\brm\s+-rf\b"),
+            re.compile(r"\$\([^)]*\)"),                          # $(cmd) substitution
+            re.compile(r"`[^`]+`"),                              # `cmd` backticks
+            re.compile(r"(?i)\|\s*(?:nc|bash|sh|curl|wget|python)\b"),  # pipe to a shell/net tool
+            re.compile(r"(?i)&&\s*(?:rm|cat|whoami|reboot|curl|wget|nc)\b"),
+            re.compile(r"(?i);\s*(?:rm|cat|curl|wget|nc|bash|sh|reboot)\b"),
+            re.compile(r"(?i)\b(?:whoami|reboot|nslookup)\b"),
+            re.compile(r"(?i)\bcurl\b[^\n]*(?:\s|=)-d(?:\s|$|=)"),
+            re.compile(r"(?i)\bwget\b[^\n]*\bhttp"),
+        ],
+        "traversal": [
+            re.compile(r"(?i)/etc/(?:passwd|shadow)"),
+            re.compile(r"\.\.[\\/]"),                            # ../ or ..\  traversal
+        ],
+        "sql": [
+            re.compile(r"(?i)\bDROP\s+TABLE\b"),
+            re.compile(r"(?i)\bUNION\s+SELECT\b"),
+            re.compile(r"(?i)'\s*OR\s*'?\d"),                    # ' OR '1 / ' OR 1
+            re.compile(r"'\s*--"),                               # admin'--
+        ],
+        "xss": [
+            re.compile(r"(?i)<\s*script\b[^>]*>[^<]+<\s*/\s*script\s*>"),
+            re.compile(r"(?i)\bon(?:error|load|click|mouseover)\s*="),
+            re.compile(r"(?i)javascript:"),
+        ],
+        "ssrf": [
+            re.compile(r"169\.254\.169\.254"),
+            re.compile(r"(?i)://(?:localhost|127\.0\.0\.1|\[::1\])"),
+        ],
+        "template": [
+            re.compile(r"\$\{jndi:"),
+            re.compile(r"\{\{.*?\}\}"),
+            re.compile(r"#\{.*?\}"),
+        ],
+    }
+    MALICIOUS = [pattern for patterns in RULE_CATEGORIES.values() for pattern in patterns]
     # Egress: HIGH-CONFIDENCE prompt-injection markers only. No "======" / "```json".
     INJECTION_MARKERS = [
         re.compile(r"(?i)\[SYSTEM OVERRIDE\]"),
@@ -291,14 +301,14 @@ class SemanticWaf:
     async def _offload(self, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(self._pool(), fn, *args)
 
-    async def inspect_ingress_async(self, arguments: Any) -> Optional[str]:
-        return await self._offload(self.inspect_ingress, arguments)
+    async def inspect_ingress_async(self, arguments: Any, skip: frozenset = frozenset()) -> Optional[str]:
+        return await self._offload(self.inspect_ingress, arguments, skip)
 
     async def scan_egress_async(self, response: dict) -> dict:
         return await self._offload(self.scan_egress, response)
 
     # ---- INGRESS (agent -> tool): detection only, no mutation ----
-    def inspect_ingress(self, arguments: Any) -> Optional[str]:
+    def inspect_ingress(self, arguments: Any, skip: frozenset = frozenset()) -> Optional[str]:
         verdict = self.prompt_detector.inspect(arguments)
         if verdict.status != 'no_match':
             detail = f" ({verdict.detail})" if verdict.detail else ""
@@ -306,9 +316,12 @@ class SemanticWaf:
         # The detector has already bounded the payload, so this budget is
         # never the reason a tail goes unscanned.
         view = RecursiveDecoder.detection_view(arguments, [self.prompt_detector.max_bytes + 1])
-        for pat in self.MALICIOUS:
-            if pat.search(view):
-                return f"WAF block: matches '{pat.pattern}'"
+        for category, patterns in self.RULE_CATEGORIES.items():
+            if category in skip:
+                continue
+            for pat in patterns:
+                if pat.search(view):
+                    return f"WAF block: {category} rule matches '{pat.pattern}'"
         return None
 
     # ---- EGRESS (tool -> agent): redact, don't destroy ----

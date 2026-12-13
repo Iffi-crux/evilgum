@@ -58,7 +58,9 @@ class _RejectUpstreamCookies(http.cookiejar.DefaultCookiePolicy):
 
 
 def _macaroon_root() -> bytes:
-    raw = os.environ.get("MACAROON_ROOT_KEY", "").encode()
+    # MACAROON_ROOT_KEY_SECRET_ID reads it from AWS Secrets Manager or Vault instead.
+    from interceptor.kms import secret_from_env_or_kms
+    raw = secret_from_env_or_kms("MACAROON_ROOT_KEY").encode()
     if raw in _BANNED_ROOT_KEYS or len(raw) < 32:
         raise RuntimeError("Refusing to start: MACAROON_ROOT_KEY missing/placeholder/<32 bytes.")
     return raw

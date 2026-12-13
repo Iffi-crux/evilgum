@@ -16,6 +16,7 @@ Redis, upstream, RBAC and the PII analyzer without external services.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from dataclasses import dataclass
@@ -125,7 +126,7 @@ async def _audit_durable(audit, event) -> None:
     record is fsynced (group commit). Falls back to the synchronous durable
     append for audit implementations without append_async."""
     append_async = getattr(audit, "append_async", None)
-    if append_async is not None:
+    if append_async is not None and inspect.iscoroutinefunction(append_async):
         await append_async(event)
     else:
         audit.append(event)
@@ -165,8 +166,15 @@ async def _identity_authorize(registry, principal) -> None:
         registry.authorize(principal.tenant_id, principal.agent_id, principal.issued_at)
 
 
-async def _waf_ingress(waf, arguments) -> Optional[str]:
-    """Ingress inspection runs on the WAF's bounded inspection pool when it has one."""
+async def _waf_ingress(waf, arguments, skip: frozenset = frozenset()) -> Optional[str]:
+    """Ingress inspection runs on the WAF's bounded inspection pool when it has one.
+
+    ``skip``: rule categories the action policy exempts for this exact tool."""
+    if skip:
+        inspect_async = getattr(waf, "inspect_ingress_async", None)
+        if inspect_async is not None:
+            return await inspect_async(arguments, skip)
+        return waf.inspect_ingress(arguments, skip)
     inspect_async = getattr(waf, "inspect_ingress_async", None)
     if inspect_async is not None:
         return await inspect_async(arguments)
@@ -221,7 +229,30 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                                    "tenant": getattr(principal, "tenant_id", None),
                                    "agent": getattr(principal, "agent_id", None),
                                    "session": getattr(principal, "session_id", None),
-                                   "tool": tool, "code": code, "detail": detail})
+                                   "tool": tool, "code": code, "detail": detail,
+                                   **({"actor": principal.actor} if getattr(principal, "actor", "") else {})})
+            except Exception:
+                logger.error("audit append failed")
+                if deps.mode_policy is not None:
+                    raise
+        if deps.metrics is not None:
+            try:
+                deps.metrics.decision(eff)
+            except Exception:
+                pass
+
+    async def arecord(outcome: str, principal, tool, code, detail: str = "") -> None:
+        """record() for the event loop: the durable fsync runs on a worker thread
+        (group commit) instead of blocking every other request while it waits."""
+        eff = ("would_" + outcome) if (SHADOW and outcome.startswith("deny")) else outcome
+        if deps.audit is not None:
+            try:
+                await _audit_durable(deps.audit, {"outcome": eff,
+                                   "tenant": getattr(principal, "tenant_id", None),
+                                   "agent": getattr(principal, "agent_id", None),
+                                   "session": getattr(principal, "session_id", None),
+                                   "tool": tool, "code": code, "detail": detail,
+                                   **({"actor": principal.actor} if getattr(principal, "actor", "") else {})})
             except Exception:
                 logger.error("audit append failed")
                 if deps.mode_policy is not None:
@@ -492,7 +523,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                    else deps.schema_lock.check_prompt_get(target, params.get("arguments")))
         if not verdict.ok:
             return deny(E_SCHEMA, verdict.reason)
-        record("allow_" + kind, principal, method, 0, detail)
+        await arecord("allow_" + kind, principal, method, 0, detail)
         return None
 
     # Pin observations live in memory. After a restart a pinned tool is not
@@ -532,14 +563,14 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     raise ValueError("invalid tool listing")
             except Exception as exc:
                 logger.warning("schema pin re-observation failed: %s", exc.__class__.__name__)
-                record("schema_reverify_failed", principal, tool_name, E_SCHEMA, exc.__class__.__name__)
+                await arecord("schema_reverify_failed", principal, tool_name, E_SCHEMA, exc.__class__.__name__)
                 return
             for tool in tools:
                 if isinstance(tool, dict) and tool.get("name") in deps.schema_lock.locks:
                     verdict = deps.schema_lock.check(tool)
                     if not verdict.ok and not getattr(verdict, "hidden", False):
                         dispatch_alert("SchemaDriftRugPull", verdict.reason)
-            record("schema_reverify", principal, tool_name, 0, "approved pins re-observed upstream")
+            await arecord("schema_reverify", principal, tool_name, 0, "approved pins re-observed upstream")
 
     def macaroon_denial(principal: Principal, el: Dict[str, Any], macaroon_token: Optional[str],
                         tool_name: Optional[str], arguments: Any) -> Optional[Dict[str, Any]]:
@@ -588,13 +619,14 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         tool_name = params.get("name", "")
         arguments = _args(params)
         if not isinstance(arguments, dict):
-            record("deny_arguments", principal, tool_name, E_INVALID, "Arguments must be an object")
+            await arecord("deny_arguments", principal, tool_name, E_INVALID, "Arguments must be an object")
             return blocks(fault(req_id, E_INVALID, "Tool arguments must be an object"))
 
         # WAF ingress (detection only, never mutates what we forward)
-        waf_err = await _waf_ingress(deps.waf, arguments)
+        waf_skip = deps.action_policy.waf_skip(tool_name) if hasattr(deps.action_policy, "waf_skip") else frozenset()
+        waf_err = await _waf_ingress(deps.waf, arguments, waf_skip)
         if waf_err:
-            record("deny_waf", principal, tool_name, E_WAF, waf_err)
+            await arecord("deny_waf", principal, tool_name, E_WAF, waf_err)
             d = blocks(fault(req_id, E_WAF, f"ANTI_GRAVITY_INTERCEPT: {waf_err}"))
             if d is not None:
                 return d
@@ -609,13 +641,13 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             authed = await deps.rbac.is_authorized(principal.agent_id, tool_name, tenant_id=principal.tenant_id)
         except Exception as exc:
             logger.error("RBAC store down, failing closed: %s", exc)
-            record("deny_rbac", principal, tool_name, E_RBAC, "store unavailable")
+            await arecord("deny_rbac", principal, tool_name, E_RBAC, "store unavailable")
             d = blocks(fault(req_id, E_RBAC, "ANTI_GRAVITY_INTERCEPT: Authorization unavailable — denied (fail-closed)."))
             if d is not None:
                 return d
             authed = True   # shadow/off: don't break traffic on infra error
         if not authed:
-            record("deny_rbac", principal, tool_name, E_RBAC)
+            await arecord("deny_rbac", principal, tool_name, E_RBAC)
             d = blocks(fault(req_id, E_RBAC, "ANTI_GRAVITY_INTERCEPT: Unauthorized Tool Access."))
             if d is not None:
                 return d
@@ -633,23 +665,23 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             decision = deps.action_policy.authorize(
                 principal.tenant_id, principal.agent_id, tool_name, arguments, identity=principal.identity)
             if not decision.allowed:
-                record("deny_action", principal, tool_name, E_ACTION, decision.audit_detail())
+                await arecord("deny_action", principal, tool_name, E_ACTION, decision.audit_detail())
                 d = blocks(fault(req_id, E_ACTION,
                     "ANTI_GRAVITY_INTERCEPT: Exact action/resource authorization denied."))
                 if d is not None:
                     return d
             elif deps.action_policy.enabled:
-                record("allow_action", principal, tool_name, 0, decision.audit_detail())
+                await arecord("allow_action", principal, tool_name, 0, decision.audit_detail())
         needs_observation = getattr(deps.schema_lock, "needs_observation", None)
         if transport is not None and callable(needs_observation) and needs_observation(tool_name):
             await reverify_pins(principal, tool_name, transport)
         verdict = deps.schema_lock.check_call(tool_name)
         if not verdict.ok:
-            record("deny_schema", principal, tool_name, E_SCHEMA, verdict.reason)
+            await arecord("deny_schema", principal, tool_name, E_SCHEMA, verdict.reason)
             return blocks(fault(req_id, E_SCHEMA, verdict.reason))
         verdict = deps.schema_lock.check_arguments(tool_name, arguments)
         if not verdict.ok:
-            record("deny_arguments", principal, tool_name, E_SCHEMA, verdict.reason)
+            await arecord("deny_arguments", principal, tool_name, E_SCHEMA, verdict.reason)
             return blocks(fault(req_id, E_SCHEMA, verdict.reason))
         return None
 
@@ -724,7 +756,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     return JSONResponse(d, status_code=503)
                 rl_ok = True
             if not rl_ok:
-                record("deny_rate", principal, None, E_RATE)
+                await arecord("deny_rate", principal, None, E_RATE)
                 d = blocks(fault(None, E_RATE, "ANTI_GRAVITY_INTERCEPT: Rate Limit Exceeded."))
                 if d is not None:
                     return JSONResponse(d)
@@ -748,7 +780,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
 
         if standard_mcp and parsed.get("method") == "server/discover":
             from interceptor.mcp_transport import discovery_response
-            record("protocol_discovery", principal, None, 0, protocol_version)
+            await arecord("protocol_discovery", principal, None, 0, protocol_version)
             return JSONResponse(discovery_response(parsed, _approved_features(deps)))
 
         # 2026-07-28 is stateless and has no initialize exchange. When a
@@ -758,10 +790,10 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 and cfg.mcp_upstream_protocol_version == "2026-07-28"):
             if parsed.get("method") == "initialize":
                 from interceptor.mcp_transport import legacy_initialize_response
-                record("protocol_initialize_bridge", principal, None, 0, protocol_version)
+                await arecord("protocol_initialize_bridge", principal, None, 0, protocol_version)
                 return JSONResponse(legacy_initialize_response(parsed, _approved_features(deps)))
             if parsed.get("method") == "notifications/initialized":
-                record("protocol_initialized_bridge", principal, None, 0, protocol_version)
+                await arecord("protocol_initialized_bridge", principal, None, 0, protocol_version)
                 return Response(status_code=202)
 
         # AG-02: normalize single object AND batch array; validate every envelope.
@@ -841,7 +873,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             # A gateway-owned fetch is never mixed with upstream work. Its
             # network policy remains fail-closed even in shadow/off mode.
             if not standard_mcp or is_batch or len(tool_calls) != 1 or len(elements) != 1:
-                record("deny_safe_fetch", principal,
+                await arecord("deny_safe_fetch", principal,
                        _params(safe_fetch_element).get("name", ""), E_ACTION,
                        "safe_fetch_requires_single_mcp_call")
                 return JSONResponse(fault(safe_fetch_element.get("id"), E_ACTION,
@@ -855,7 +887,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             except Exception as exc:
                 from interceptor.safe_fetch import SafeFetchError
                 reason = exc.code if isinstance(exc, SafeFetchError) else "safe_fetch_unavailable"
-                record("deny_safe_fetch", principal,
+                await arecord("deny_safe_fetch", principal,
                        _params(safe_fetch_element).get("name", ""), E_ACTION, reason)
                 return JSONResponse(fault(safe_fetch_element.get("id"), E_ACTION,
                     "Gateway safe fetch denied the request."))
@@ -897,7 +929,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 denied_name = _params(denied_el).get("name", "")
                 msg = f"Tainted session '{session_id}' attempted sink '{denied_name}'."
                 dispatch_alert("DataExfiltrationAttempt", msg)
-                record("deny_taint", principal, denied_name, E_TAINT, msg)
+                await arecord("deny_taint", principal, denied_name, E_TAINT, msg)
                 d = blocks(fault(denied_el.get("id"), E_TAINT,
                     "ANTI_GRAVITY_INTERCEPT: Cross-boundary exfiltration attempt blocked."))
                 if d is not None:
@@ -941,7 +973,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     single=standard_mcp and not is_batch and len(elements) == 1,
                     runtime_security=deps.runtime_security, audit_sink=deps.audit.append if deps.audit is not None else None)
             except ProtectionDenied as exc:
-                record("deny_protection", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_ACTION, exc.reason)
+                await arecord("deny_protection", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_ACTION, exc.reason)
                 return JSONResponse(fault(tool_calls[0].get("id"), E_ACTION, "Protection pack denied the call: " + exc.reason))
             except Exception:
                 return JSONResponse(fault(None, E_UPSTREAM, "Protection pack storage unavailable; request not forwarded."), status_code=503)
@@ -977,10 +1009,10 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 output_observation = deps.output_provenance.reserve(principal, tool_calls[0],
                     "gateway-safe-fetch" if safe_fetch_plan is not None else cfg.upstream_url,
                     is_sink=cfg.is_sink(_params(tool_calls[0])["name"]))
-                deps.audit.append({"outcome": "output_observation_reserved", "tenant": principal.tenant_id,
+                await _audit_durable(deps.audit, {"outcome": "output_observation_reserved", "tenant": principal.tenant_id,
                     "agent": principal.agent_id, "observation_id": output_observation})
             except OutputSinkDenied:
-                record("deny_output_sink", principal, _params(tool_calls[0])["name"], E_TAINT)
+                await arecord("deny_output_sink", principal, _params(tool_calls[0])["name"], E_TAINT)
                 return JSONResponse(fault(tool_calls[0].get("id"), E_TAINT, "Untrusted tool output prevents this sink action."))
             except Exception:
                 return JSONResponse(fault(None, E_UPSTREAM, "Output provenance unavailable; request not forwarded."), status_code=503)
@@ -1053,7 +1085,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         await asyncio.to_thread(deps.runtime_security.after_dispatch, runtime_intent, failed=True)
                     except Exception:
                         logger.error("Runtime outcome storage failed after safe fetch denial")
-                record("deny_safe_fetch", principal,
+                await arecord("deny_safe_fetch", principal,
                        _params(safe_fetch_element).get("name", "") if safe_fetch_element else None,
                        E_ACTION, exc.code)
                 return JSONResponse(fault(parsed.get("id"), E_ACTION,
@@ -1084,14 +1116,14 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         await asyncio.to_thread(deps.runtime_security.after_dispatch, runtime_intent, failed=True)
                     except Exception:
                         logger.error("Runtime outcome storage failed after redaction failure")
-                record("deny_protection_output", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_UPSTREAM)
+                await arecord("deny_protection_output", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_UPSTREAM)
                 return JSONResponse(fault(parsed.get("id") if isinstance(parsed, dict) else None, E_UPSTREAM,
                     "Tool output withheld: secret redaction failed. Execution may have occurred; do not retry automatically."), status_code=502)
         # --- end protection packs: response redaction ---
         if output_observation is not None:
             try:
                 provenance = deps.output_provenance.finish(output_observation, tool_calls[0], rpc_resp)
-                deps.audit.append({"outcome": "untrusted_tool_output", "tenant": principal.tenant_id,
+                await _audit_durable(deps.audit, {"outcome": "untrusted_tool_output", "tenant": principal.tenant_id,
                     "agent": principal.agent_id, "tool": _params(tool_calls[0])["name"], **provenance})
             except Exception:
                 return JSONResponse(fault(tool_calls[0].get("id"), E_UPSTREAM,
@@ -1152,14 +1184,14 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 # Reserved gateway field: never accept upstream assertions of trust.
                 result["_meta"]["io.faseel.evilgum/output-provenance"] = provenance
             response_error = next((r["error"] for r in out if isinstance(r, dict) and "error" in r), None)
-            record("response_error" if response_error else "allow", principal,
+            await arecord("response_error" if response_error else "allow", principal,
                    ",".join(_params(e).get("name", "") for e in tool_calls) or None,
                    response_error.get("code", E_UPSTREAM) if response_error else 0)
             return JSONResponse(out if isinstance(rpc_resp, list) else out[0])
         except AuthorizationUnavailable as exc:
             logger.error("RBAC store down after dispatch, withholding: %s", exc)
             try:
-                record("deny_rbac", principal, None, E_RBAC, "store unavailable after dispatch")
+                await arecord("deny_rbac", principal, None, E_RBAC, "store unavailable after dispatch")
             except Exception:
                 logger.error("audit append failed after dispatch")
             return JSONResponse(fault(parsed.get("id") if isinstance(parsed, dict) else None, E_RBAC,
@@ -1168,7 +1200,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         except Exception as exc:
             logger.exception("post-dispatch processing failed: %s", exc)
             try:
-                record("post_dispatch_error", principal, None, E_UPSTREAM, exc.__class__.__name__)
+                await arecord("post_dispatch_error", principal, None, E_UPSTREAM, exc.__class__.__name__)
             except Exception:
                 logger.error("audit append failed after dispatch")
             return JSONResponse(fault(parsed.get("id") if isinstance(parsed, dict) else None, E_UPSTREAM,

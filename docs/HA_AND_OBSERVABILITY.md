@@ -4,34 +4,27 @@ EvilGum sits in the request path of every agent tool call, so it must not be a
 single point of failure, must be turn-on-able without breaking traffic, and must
 be observable. This is how.
 
-## 1. Horizontal scaling — the replicas are stateless
+## 1. Horizontal scaling: not yet (one process per workspace)
 
-A gateway replica keeps **no per-request state in memory**. Everything shared
-lives in Redis:
+Correction (13 December 2026): earlier versions of this page said replicas are
+stateless and share taint state in Redis. That is only true of the in-memory
+development engine. The production gateway keeps durable security state (taint,
+approvals, inventory, identity) in a local SQLite database that one process
+locks (`SingleWorkerLock`), and its audit is a single hash chain. So today:
 
-- **taint / information-flow state** — keyed by `tenant:session` in Redis
-- **rate-limit buckets** — a Redis token bucket, timestamped from Redis's own
-  clock so replicas with skewed wall-clocks agree
+- **Production runs one gateway process per workspace.** A restart is an outage
+  for that workspace; Redis is only the rate limiter.
+- `docker-compose.ha.yml` is an **experimental** multi-replica topology for
+  availability tests in **shadow** mode. nginx pins each bearer token to one
+  replica (consistent hash). If a replica dies, its sessions' taint is lost,
+  which is fail-open for data-flow control, so do not use it to enforce.
+- Each replica writes its **own** audit chain in its own data directory (a
+  shared file would fork the chain). Forward every replica's audit to your SIEM
+  with the `AuditLog` `forward` hook.
 
-So you run N replicas behind a load balancer and any replica serves any request:
-
-```bash
-docker compose -f docker-compose.ha.yml up -d --scale gateway=3
-```
-
-The one piece of state that is **not** shared is the **audit log**. Each replica
-appends to its own hash-chained file. Two options:
-
-1. **Ship it (recommended).** The `AuditLog` has a `forward` hook — send each
-   record to your SIEM (Splunk/Elastic/OTel) and treat that as the system of
-   record. Per-replica files become local buffers.
-2. **Shared volume.** For a small deployment, point every replica at one volume
-   (as the compose file does). Note the chain is *per-replica*; verify each
-   replica's chain independently.
-
-Redis itself should be HA in production (Sentinel or a managed Redis). If Redis
-is down the gateway **fails closed** in `enforce` mode — a blocked call, never a
-leaked one.
+Real HA needs the durable state in a shared, replicated store (Postgres or a
+Redis cluster with fencing) and the audit chain in a replicated log; that is on
+the roadmap, not in this release.
 
 ## 2. Readiness & liveness
 
@@ -40,7 +33,7 @@ leaked one.
 | `GET /healthz` | Liveness | 200 as long as the process serves. Touches nothing. Restart the container if it fails. |
 | `GET /readyz` | Readiness | 200 only if Redis is reachable. **Pull the replica from the LB** when it returns 503 — it can't enforce correctly without shared state. |
 
-nginx (`deploy/nginx-ha.conf`) round-robins the pool and ejects a replica after
+nginx (`deploy/nginx-ha.conf`) pins each token to a replica and ejects a replica after
 2 failures. Kubernetes users: wire `/healthz` to `livenessProbe` and `/readyz`
 to `readinessProbe`.
 
