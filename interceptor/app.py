@@ -136,8 +136,9 @@ def build_production_app(*, verifier_factory=JwtVerifier):
         limits=upstream_limits,
         timeout=httpx.Timeout(30.0),
     )
-    if session_mode == 'true':
-        http_client.cookies.jar.set_policy(_RejectUpstreamCookies())
+    # EG-06: one client serves every principal, so it never stores or sends an
+    # upstream cookie in any mode (stateless or experimental stateful).
+    http_client.cookies.jar.set_policy(_RejectUpstreamCookies())
 
     r_taint = redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
     r_rate = redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)

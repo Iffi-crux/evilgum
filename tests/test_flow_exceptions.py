@@ -308,6 +308,8 @@ async def test_gateway_audits_the_exception_without_values(build):
         assert "error" not in call(2, "create_or_update_file", _update())
         assert call(3, "create_or_update_file", _update(content=BODY))["error"]["code"] == -32001
     granted = [e for e in audit.entries if e.get("outcome") == "allow_flow_exception"]
+    # EG-16: every record of a request carries its correlation id (an opaque random value).
+    assert all(isinstance(e.pop("correlation_id", None), str) for e in granted)
     assert granted == [{"outcome": "allow_flow_exception", "tenant": "default", "agent": "agent-1",
                         "session": "fx1", "tool": "create_or_update_file", "rules": [SHA_RULE.as_dict()]}]
     assert SHA not in json.dumps(audit.entries) and BODY not in json.dumps(audit.entries)

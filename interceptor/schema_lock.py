@@ -71,6 +71,9 @@ class SchemaLock:
         self.durable_state = None
         self.input_validators = {}
         self.output_validators = {}
+        # x-mcp-header mappings of each observed approved tool (EG-11):
+        # ((path, header), ...), or None when the mapping is invalid.
+        self.header_mappings: Dict[str, Any] = {}
         # Compiled (input, output) validators keyed by the definition's pin
         # hash. The hash covers both schemas, so a cache hit is exactly the
         # reviewed definition; only approved hashes are ever cached.
@@ -118,6 +121,11 @@ class SchemaLock:
         properties = getattr(validator, "schema", {}).get("properties") if validator is not None else None
         return dict(properties) if isinstance(properties, dict) else {}
 
+    def parameter_headers(self, name: str):
+        """x-mcp-header mappings of the reviewed, observed tool: a tuple of
+        (path, header), () when none or not yet observed, None when invalid."""
+        return self.header_mappings.get(name, ())
+
     def check_output(self, name: str, result: Any) -> Verdict:
         from interceptor.input_schema import accepts
         validator = self.output_validators.get(name)
@@ -157,6 +165,7 @@ class SchemaLock:
             self.verified.discard(name)
             self.input_validators.pop(name, None)
             self.output_validators.pop(name, None)
+            self.header_mappings.pop(name, None)
             if self.durable_state is not None:
                 self.durable_state.quarantine(name)
             return Verdict(ok=False, reason=f"schema drift on '{name}'")
@@ -179,11 +188,17 @@ class SchemaLock:
             except Exception:
                 self.input_validators.pop(name, None)
                 self.output_validators.pop(name, None)
+                self.header_mappings.pop(name, None)
                 self.verified.discard(name)
                 return Verdict(False, "Unsupported or invalid input schema; tool unavailable")
             compiled = (validator, output_validator)
             self._compiled[computed] = compiled
         validator, output_validator = compiled
+        from interceptor.mcp_transport import parameter_headers
+        try:
+            self.header_mappings[name] = parameter_headers(tool.get('inputSchema', tool.get('input_schema', {})))
+        except ValueError:
+            self.header_mappings[name] = None  # unavailable wherever 2026-07-28 headers apply
 
         if expected is None:  # learning mode
             self.locks[name] = computed

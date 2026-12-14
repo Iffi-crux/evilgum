@@ -153,3 +153,25 @@ def build(cfg, rsa_keys):
         app = create_app(c, deps)
         return app, deps, up, priv
     return _build
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "raw_mcp_headers: send MCP requests exactly as written "
+                            "(no automatic 2026-07-28 Mcp-Method/Mcp-Name headers)")
+
+
+@pytest.fixture(autouse=True)
+def _compliant_modern_mcp_test_clients(request, monkeypatch):
+    """EG-11: a 2026-07-28 client must send Mcp-Method (and Mcp-Name where it
+    applies) matching the body. In-process test clients of the gateway do so
+    unless a test opts out with ``raw_mcp_headers`` to exercise the checks."""
+    if request.node.get_closest_marker("raw_mcp_headers"):
+        return
+    import httpx
+    from tests.mcp_headers import add_standard_headers
+    original = httpx.ASGITransport.handle_async_request
+
+    async def handle(self, outgoing):
+        add_standard_headers(outgoing)
+        return await original(self, outgoing)
+    monkeypatch.setattr(httpx.ASGITransport, "handle_async_request", handle)

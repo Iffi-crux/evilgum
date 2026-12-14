@@ -229,3 +229,60 @@ def reference_text(audit: Any, tenant: Any, value: Any) -> str:
     """A reference for a free-text detail field (resource URI, prompt name)."""
     refs = references_for(audit)
     return refs.ref(tenant, value) if refs is not None else "[unreferenced]"
+
+
+# ---- terminal outcomes (EG-16) ------------------------------------------------
+# Every audited gateway request ends with exactly one record that carries
+# ``final`` (one of TERMINAL_CLASSES) and the request's ``correlation_id``.
+# Intermediate records (forward_intent, allow_action, inventory_*, shadow
+# would_deny_*) share the correlation id but are never terminal, so reports can
+# count decisions without counting a request twice or counting intent alone.
+TERMINAL_CLASSES = ("allow", "deny", "refused", "error")
+TERMINAL_RECORD = "request_outcome"
+# Typed, value-free reasons for terminal records the gateway writes itself.
+TERMINAL_REASON_CODES = frozenset({
+    "completed", "accepted", "rejected", "invalid_request", "payload_too_large", "rate_limited",
+    "unauthorized", "dependency_unavailable", "audit_unavailable", "runtime_authorization_denied",
+    "runtime_storage_unavailable", "runtime_security_unavailable", "project_trust_changed",
+    "mode_policy_changed", "protection_storage_unavailable", "output_provenance_unavailable",
+    "workload_revoked", "inventory_unavailable", "upstream_outcome_unknown", "upstream_unreachable",
+    "outcome_storage_unavailable", "outcome_unverified", "output_provenance_failed",
+    "internal_error", "unspecified",
+})
+_GATEWAY_ANSWERED = frozenset({"allow", "protocol_discovery", "protocol_initialize_bridge",
+                               "protocol_initialized_bridge"})
+_ERRORS = frozenset({"response_error", "post_dispatch_error"})
+
+
+def terminal_class(outcome: Any) -> Optional[str]:
+    """The terminal class of a decision record, or None for intermediate records.
+
+    Shadow-mode ``would_deny_*`` records are observations, not outcomes."""
+    if not isinstance(outcome, str):
+        return None
+    if outcome in _GATEWAY_ANSWERED:
+        return "allow"
+    if outcome in _ERRORS:
+        return "error"
+    if outcome.startswith("deny_"):
+        return "deny"
+    return None
+
+
+def terminal_reason(reason: Any) -> str:
+    return reason if isinstance(reason, str) and reason in TERMINAL_REASON_CODES else "unspecified"
+
+
+def record_final(event: Any) -> Optional[str]:
+    """The terminal class of a stored audit event (report side).
+
+    Records written since EG-16 say so explicitly (``final``). Older records,
+    written before correlation existed, fall back to their outcome name."""
+    if not isinstance(event, Mapping):
+        return None
+    final = event.get("final")
+    if final in TERMINAL_CLASSES:
+        return final
+    if "correlation_id" in event:
+        return None
+    return terminal_class(event.get("outcome"))

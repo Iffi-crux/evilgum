@@ -8,7 +8,10 @@ before the normal security checks; stateful upstreams remain unsupported.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import copy
+import http.cookiejar
 import json
 import logging
 import re
@@ -41,6 +44,272 @@ MAX_LIST_TOOLS = 100
 MAX_LIST_ITEMS = MAX_LIST_TOOLS  # the same bound for every merged listing
 MAX_CURSOR_CHARS = 1024
 CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+
+
+# 2026-07-28 standard request headers. Mcp-Method is required on every
+# request; Mcp-Name carries params.name (tools/call, prompts/get) or
+# params.uri (resources/read). Schema-defined headers (x-mcp-header) are
+# sent as Mcp-Param-{Name}. Mismatches are HTTP 400 with HeaderMismatch.
+HEADER_MISMATCH = -32020
+NAME_SOURCES = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+PARAM_PREFIX = "mcp-param-"
+MAX_ROUTING_HEADER_CHARS = 8192
+MAX_PARAMETER_HEADERS = 32
+_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_SAFE_INTEGER = 2 ** 53 - 1
+# Cacheable results (CacheableResult). EvilGum filters, inspects or rewrites
+# each one per principal, so a modern client always receives them as
+# private and immediately stale, whatever the upstream hinted.
+CACHEABLE_METHODS = frozenset(LIST_METHODS) | {"resources/read"}
+MODERN_ONLY_RESULT_FIELDS = ("resultType", "cacheScope", "ttlMs")
+
+
+class HeaderMismatch(ValueError):
+    """A standard or schema-defined header is missing, malformed or disagrees
+    with the request body. The header value is never echoed."""
+
+    def __init__(self, header):
+        self.header = header
+        super().__init__(f"Header mismatch: {header}")
+
+
+def header_mismatch_error(message, error):
+    return {"jsonrpc": "2.0", "id": message.get("id") if isinstance(message, dict) else None,
+            "error": {"code": HEADER_MISMATCH,
+                      "message": f"Header mismatch: {error.header} is missing or does not match the request body"}}
+
+
+class RejectCookies(http.cookiejar.DefaultCookiePolicy):
+    """Never store or send an upstream cookie (EG-06). A gateway client is
+    shared by every principal, so a cookie would create continuity between
+    callers; no supported upstream contract is identity-isolated by cookie."""
+
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
+
+
+def reject_cookies(client):
+    """Make a shared HTTPX client cookie-free (idempotent)."""
+    cookies = getattr(client, "cookies", None)
+    jar = getattr(cookies, "jar", None)
+    if not isinstance(jar, http.cookiejar.CookieJar):
+        return
+    if not isinstance(getattr(jar, "_policy", None), RejectCookies):
+        jar.set_policy(RejectCookies())
+    if len(jar):
+        jar.clear()
+
+
+def _plain_header_text(text):
+    return (all(c == "\t" or 0x20 <= ord(c) <= 0x7E for c in text)
+            and text == text.strip(" \t")
+            and not (text.startswith("=?base64?") and text.endswith("?=")))
+
+
+def header_text(value):
+    """String form of a header-mapped value: bool, safe integer or string."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        if not -_SAFE_INTEGER <= value <= _SAFE_INTEGER:
+            raise ValueError("Header-mapped integer outside the safe range")
+        return str(value)
+    if isinstance(value, float) and value.is_integer() and abs(value) <= _SAFE_INTEGER:
+        return str(int(value))
+    if isinstance(value, str):
+        return value
+    raise ValueError("Header-mapped values must be strings, integers or booleans")
+
+
+def encode_header_value(value) -> str:
+    """Encode for an MCP header: plain visible ASCII as-is, anything else as
+    ``=?base64?<base64 of UTF-8>?=``."""
+    text = header_text(value)
+    if _plain_header_text(text):
+        return text
+    return "=?base64?" + base64.b64encode(text.encode("utf-8")).decode("ascii") + "?="
+
+
+def decode_header_value(raw: str) -> str:
+    """Decode a received MCP header value; ValueError if malformed."""
+    if (not isinstance(raw, str) or len(raw) > MAX_ROUTING_HEADER_CHARS
+            or not all(c == "\t" or 0x20 <= ord(c) <= 0x7E for c in raw)):
+        raise ValueError("Invalid header characters")
+    if raw.startswith("=?base64?") and raw.endswith("?=") and len(raw) >= 11:
+        try:
+            return base64.b64decode(raw[9:-2], validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            raise ValueError("Invalid Base64 header value") from None
+    return raw
+
+
+def parameter_headers(input_schema):
+    """x-mcp-header mappings of a tool input schema: ((path, header), ...).
+
+    Raises ValueError for any mapping the 2026-07-28 rules forbid: a name that
+    is empty, not an HTTP token or not unique ignoring case; a mapping on a
+    type other than string, integer or boolean; or a mapping that is not
+    reachable through ``properties`` alone (arrays, combinators, conditionals
+    and references are refused). A tool with such a mapping is unavailable
+    wherever 2026-07-28 headers are used.
+    """
+    data_keywords = {"enum", "const", "default", "examples"}
+    found, names = [], set()
+
+    def visit(node, path, static):
+        if isinstance(node, list):
+            for child in node:
+                visit(child, path, False)
+            return
+        if not isinstance(node, dict):
+            return
+        if "x-mcp-header" in node:
+            header = node["x-mcp-header"]
+            if not static or not path:
+                raise ValueError("x-mcp-header is only allowed on statically reachable properties")
+            if not isinstance(header, str) or not _TOKEN.fullmatch(header):
+                raise ValueError("x-mcp-header must be an HTTP token")
+            if header.lower() in names:
+                raise ValueError("x-mcp-header names must be unique")
+            if node.get("type") not in ("string", "integer", "boolean"):
+                raise ValueError("x-mcp-header applies only to string, integer or boolean properties")
+            names.add(header.lower())
+            found.append((tuple(path), header))
+        for key, child in node.items():
+            if key in data_keywords or key == "x-mcp-header":
+                continue
+            if key == "properties" and isinstance(child, dict):
+                for name, sub in child.items():
+                    visit(sub, path + [name], static)
+            elif key.startswith("x-"):
+                continue  # other vendor annotations are opaque data
+            else:
+                visit(child, path, False)
+
+    if input_schema is not None and not isinstance(input_schema, dict):
+        raise ValueError("Invalid input schema")
+    visit(input_schema or {}, [], True)
+    if len(found) > MAX_PARAMETER_HEADERS:
+        raise ValueError("Too many x-mcp-header mappings")
+    return tuple(found)
+
+
+def _mapped_value(arguments, path):
+    value = arguments
+    for part in path:
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def routing_headers(message, mappings=()):
+    """Standard headers derived from one validated outgoing message."""
+    method = message["method"]
+    headers = {"Mcp-Method": method}
+    source = NAME_SOURCES.get(method)
+    params = message.get("params") or {}
+    if source is not None:
+        headers["Mcp-Name"] = encode_header_value(params[source])
+    if method == "tools/call":
+        arguments = params.get("arguments") or {}
+        for path, header in mappings or ():
+            value = _mapped_value(arguments, path)
+            if value is not None:
+                headers["Mcp-Param-" + header] = encode_header_value(value)
+    return headers
+
+
+def _single_header(request, name):
+    values = request.headers.getlist(name)
+    if len(values) > 1:
+        raise HeaderMismatch(name)
+    return values[0] if values else None
+
+
+def _matches(raw, expected) -> bool:
+    try:
+        received = decode_header_value(raw)
+    except ValueError:
+        return False
+    if isinstance(expected, bool) or isinstance(expected, str):
+        return received == header_text(expected)
+    if isinstance(expected, (int, float)):
+        try:
+            number = float(received) if any(c in received for c in ".eE") else int(received, 10)
+        except ValueError:
+            return False
+        return number == expected
+    return False
+
+
+def check_routing_headers(request, message, required: bool) -> None:
+    """Ingress consistency of Mcp-Method and Mcp-Name with the body.
+
+    Required for 2026-07-28 requests; for older versions they are optional
+    but, when present, must still agree with the body.
+    """
+    method = message.get("method")
+    sent_method = _single_header(request, "mcp-method")
+    if sent_method is None:
+        if required:
+            raise HeaderMismatch("Mcp-Method")
+    elif not _matches(sent_method, method):
+        raise HeaderMismatch("Mcp-Method")
+    source = NAME_SOURCES.get(method)
+    sent_name = _single_header(request, "mcp-name")
+    if source is None:
+        if sent_name is not None:
+            raise HeaderMismatch("Mcp-Name")
+        return
+    if sent_name is None:
+        if required:
+            raise HeaderMismatch("Mcp-Name")
+        return
+    if not _matches(sent_name, (message.get("params") or {}).get(source)):
+        raise HeaderMismatch("Mcp-Name")
+
+
+def check_parameter_headers(request, message, mappings) -> None:
+    """Ingress consistency of Mcp-Param-* with a tools/call body.
+
+    A mapped value present in the body requires a matching header; a header
+    for a mapped value absent from the body is a mismatch. Unrecognized
+    Mcp-Param headers are ignored and never forwarded: outbound headers are
+    always derived again from the validated body.
+    """
+    arguments = (message.get("params") or {}).get("arguments") or {}
+    for path, header in mappings or ():
+        sent = _single_header(request, PARAM_PREFIX + header.lower())
+        value = _mapped_value(arguments, path)
+        if value is None:
+            if sent is not None:
+                raise HeaderMismatch("Mcp-Param-" + header)
+            continue
+        if sent is None or not _matches(sent, value):
+            raise HeaderMismatch("Mcp-Param-" + header)
+
+
+def finalize_result(payload, method, client_version):
+    """Last step before a result leaves the gateway (after every transform).
+
+    Modern cacheable results are private and immediately stale: each one was
+    filtered or inspected for this principal. Legacy clients never receive
+    modern-only result fields.
+    """
+    if not isinstance(payload, dict) or not isinstance(payload.get("result"), dict):
+        return payload
+    result = payload["result"]
+    if client_version == MODERN_VERSION:
+        if method in CACHEABLE_METHODS:
+            result.update(cacheScope="private", ttlMs=0)
+    elif client_version == LEGACY_VERSION:
+        for key in MODERN_ONLY_RESULT_FIELDS:
+            result.pop(key, None)
+    return payload
 
 
 class UnsupportedProtocolVersion(ValueError):
@@ -101,6 +370,7 @@ def validate_message(request: Request, message) -> str:
         if client_info is not None and (not isinstance(client_info, dict)
                 or not all(isinstance(client_info.get(k), str) and client_info[k] for k in ("name", "version"))):
             raise HTTPException(400, "Invalid modern MCP client information")
+        check_routing_headers(request, message, required=True)
         if "inputResponses" in params or "requestState" in params:
             raise HTTPException(400, "Input-required continuation is outside the supported tools-only profile")
         if type(message.get("id")) not in (str, int):
@@ -113,6 +383,8 @@ def validate_message(request: Request, message) -> str:
             raise HTTPException(400, "Requests require a string or integer id")
     else:
         raise HTTPException(400, "Method is outside the supported tools-only profile")
+    if version == LEGACY_VERSION:
+        check_routing_headers(request, message, required=False)
     if version == LEGACY_VERSION and method == "initialize":
         if params.get("capabilities", {}) != {}:
             raise HTTPException(400, "Client capabilities are unsupported in this stateless profile")
@@ -301,8 +573,6 @@ async def _forward_list(client, cfg, message, **options):
         return first
     result = first["result"]
     cursor = result.pop("nextCursor", None)
-    if cursor is None:
-        return first
     # Only the first exchange may observe a session or provider receipt.
     later = {**options, "receipt_out": None, "allow_session_creation": False, "session_out": None}
     names, seen, items, pages = set(), set(), [], 1
@@ -321,6 +591,7 @@ async def _forward_list(client, cfg, message, **options):
         if len(items) > MAX_LIST_ITEMS:
             raise ValueError(f"Upstream {noun} listing exceeds the {noun} limit")
 
+    # One page or many: the same identity, duplicate and count checks (EG-23).
     merge(result)
     while cursor is not None:
         if cursor in seen:
@@ -344,11 +615,20 @@ async def _forward_list(client, cfg, message, **options):
 
 async def _forward_once(client, cfg, message, *, protocol_version=LEGACY_VERSION,
                         gateway_attestation=None, user_assertion=None, receipt_out=None, upstream_session=None,
-                        allow_session_creation=False, session_out=None, size_out=None, approved=None):
+                        allow_session_creation=False, session_out=None, size_out=None, approved=None,
+                        param_headers=()):
     upstream_version = cfg.mcp_upstream_protocol_version
     outgoing = _bridge_request(message, protocol_version, upstream_version)
+    # EG-06: the client is shared by every principal; never keep or replay
+    # an upstream cookie, whatever the gateway mode.
+    reject_cookies(client)
     headers = {"Accept": "application/json, text/event-stream",
                "MCP-Protocol-Version": upstream_version}
+    if upstream_version == MODERN_VERSION and "id" in outgoing:
+        # EG-11: derived from the validated message, never copied from the client.
+        if param_headers is None:
+            raise ValueError("Tool has an invalid x-mcp-header mapping")
+        headers.update(routing_headers(outgoing, param_headers))
     if gateway_attestation is not None:
         headers["X-EvilGum-Attestation"] = gateway_attestation
     if user_assertion is not None:

@@ -16,9 +16,11 @@ Redis, upstream, RBAC and the PII analyzer without external services.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
+import secrets
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -36,6 +38,7 @@ from interceptor.rbac import RbacEngine
 from interceptor.rate_limiter import RedisTokenBucketRateLimiter
 from interceptor.schema_lock import SchemaLock
 from interceptor.egress_guard import EgressGuard
+from interceptor.mcp_transport import MODERN_VERSION as _MODERN_MCP
 from interceptor.mcp_transport import (validate_headers, validate_message, forward_json,
                                        LIST_METHODS, RESOURCE_PROMPT_METHODS)
 from mesh.semantic_waf import SemanticWaf
@@ -123,10 +126,96 @@ class Deps:
     protections: Any = None  # interceptor.protection_packs.Protections (opt-in packs)
 
 
+class _RequestAudit:
+    """Per-request audit correlation (EG-16): one id for every record of the
+    request, and exactly one record marked ``final``."""
+    __slots__ = ("correlation_id", "final", "intent", "dispatched", "pending")
+
+    def __init__(self):
+        self.correlation_id = secrets.token_hex(16)
+        self.final = None          # terminal class once a terminal record is durable
+        self.intent = False        # forward_intent is durable
+        self.dispatched = False    # the upstream call has started
+        self.pending = None        # (final, reason_code) for a refusal without its own record
+
+
+_REQUEST_AUDIT: contextvars.ContextVar = contextvars.ContextVar("evilgum_request_audit", default=None)
+
+
+def _correlate(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach the request's correlation id and, for the first terminal decision,
+    its ``final`` class. The caller marks the request final once the append is durable."""
+    state = _REQUEST_AUDIT.get()
+    if state is None or not isinstance(event, dict):
+        return event
+    event = dict(event)
+    event.setdefault("correlation_id", state.correlation_id)
+    if state.final is None and "final" not in event:
+        final = audit_schema.terminal_class(event.get("outcome"))
+        if final is not None:
+            event["final"] = final
+    elif state.final is not None:
+        event.pop("final", None)   # a request has exactly one terminal record
+    return event
+
+
+def _settled(event: Dict[str, Any]) -> None:
+    state = _REQUEST_AUDIT.get()
+    if state is None or not isinstance(event, dict):
+        return
+    if event.get("final") is not None and state.final is None:
+        state.final = event["final"]
+    if event.get("outcome") == "forward_intent":
+        state.intent = True
+
+
+def _refused(final: str, reason: str, response):
+    """Name the typed outcome of a refusal that writes no record of its own."""
+    state = _REQUEST_AUDIT.get()
+    if state is not None and state.pending is None:
+        state.pending = (final, audit_schema.terminal_reason(reason))
+    return response
+
+
+def _response_outcome(response, state) -> tuple:
+    """Typed terminal outcome of a response that no decision record settled."""
+    if state.pending is not None:
+        return state.pending
+    status = getattr(response, "status_code", 500)
+    body = None
+    raw = getattr(response, "body", b"")
+    if raw:
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            body = None
+    errored = isinstance(body, dict) and "error" in body or isinstance(body, list) and any(
+        isinstance(item, dict) and "error" in item for item in body)
+    if status in (401, 403):
+        return "deny", "unauthorized"
+    if status == 413:
+        return "refused", "payload_too_large"
+    if status == 429:
+        return "refused", "rate_limited"
+    if status >= 500:
+        return ("error", "upstream_outcome_unknown") if state.dispatched else ("refused", "dependency_unavailable")
+    if status >= 400:
+        return "refused", "invalid_request"
+    if errored:
+        return ("error", "rejected") if state.dispatched else ("refused", "rejected")
+    return "allow", ("completed" if status == 200 else "accepted")
+
+
 async def _audit_durable(audit, event) -> None:
     """Durable audit append without blocking the event loop: returns once this
     record is fsynced (group commit). Falls back to the synchronous durable
     append for audit implementations without append_async."""
+    event = _correlate(event)
+    await _audit_append(audit, event)
+    _settled(event)
+
+
+async def _audit_append(audit, event) -> None:
     append_async = getattr(audit, "append_async", None)
     if append_async is not None and inspect.iscoroutinefunction(append_async):
         await append_async(event)
@@ -227,12 +316,14 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         eff = ("would_" + outcome) if (SHADOW and outcome.startswith("deny")) else outcome
         if deps.audit is not None:
             try:
-                deps.audit.append({"outcome": eff,
+                event = _correlate({"outcome": eff,
                                    "tenant": getattr(principal, "tenant_id", None),
                                    "agent": getattr(principal, "agent_id", None),
                                    "session": getattr(principal, "session_id", None),
                                    "tool": tool, "code": code, "detail": detail,
                                    **({"actor": principal.actor} if getattr(principal, "actor", "") else {})})
+                deps.audit.append(event)
+                _settled(event)
             except Exception:
                 logger.error("audit append failed")
                 if deps.mode_policy is not None:
@@ -710,6 +801,39 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             raise HTTPException(404, "Use the supported /mcp endpoint")
         # Defensive catch-all: no malformed input may produce an unhandled 500 or leak a
         # stack trace. HTTPException (413/401) passes through; anything else fails closed.
+        state = _RequestAudit()
+        token = _REQUEST_AUDIT.set(state)
+        try:
+            response = await _handle_rpc(request, principal)
+        finally:
+            _REQUEST_AUDIT.reset(token)
+        return await _settle_request(state, response, principal)
+
+    async def _settle_request(state, response, principal):
+        """Exactly one terminal record per audited request (EG-16). A request
+        settled by a decision record (allow, deny_*, response_error, ...) is
+        done; otherwise the gateway records the typed outcome of its response.
+        If that record cannot be made durable after the intent was recorded,
+        the response is withheld: an unrecorded outcome is never reported as done."""
+        if deps.audit is None or state.final is not None:
+            return response
+        final, reason = _response_outcome(response, state)
+        token = _REQUEST_AUDIT.set(state)
+        try:
+            await _audit_durable(deps.audit, {"outcome": audit_schema.TERMINAL_RECORD,
+                "tenant": getattr(principal, "tenant_id", None), "agent": getattr(principal, "agent_id", None),
+                "session": getattr(principal, "session_id", None), "final": final, "reason_code": reason,
+                "status": getattr(response, "status_code", None)})
+        except Exception:
+            logger.error("terminal audit record failed (%s/%s)", final, reason)
+            if state.intent or state.dispatched:
+                return JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; outcome not recorded. "
+                    "Execution may have occurred; do not automatically retry."), status_code=503)
+        finally:
+            _REQUEST_AUDIT.reset(token)
+        return response
+
+    async def _handle_rpc(request: Request, principal: Principal):
         t0 = time.perf_counter()
         request.state.inventory_event = None
         request.state.inventory_dispatched = False
@@ -787,11 +911,15 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
 
         protocol_version = None
         if standard_mcp:
-            from interceptor.mcp_transport import UnsupportedProtocolVersion, unsupported_version_error
+            from interceptor.mcp_transport import (UnsupportedProtocolVersion, unsupported_version_error,
+                                                   HeaderMismatch, header_mismatch_error)
             try:
                 protocol_version = validate_message(request, parsed)
             except UnsupportedProtocolVersion as exc:
                 return JSONResponse(unsupported_version_error(parsed, exc), status_code=400)
+            except HeaderMismatch as exc:
+                # EG-11: MCP HeaderMismatch; nothing is forwarded.
+                return JSONResponse(header_mismatch_error(parsed, exc), status_code=400)
             if deps.upstream_sessions is not None and protocol_version != '2025-11-25':
                 return JSONResponse(fault(parsed.get('id'), E_INVALID,
                     'Experimental upstream sessions require MCP 2025-11-25.'), status_code=400)
@@ -881,6 +1009,24 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                                                   transport=(standard_mcp, protocol_version))
                 if denial is not None:
                     return JSONResponse(denial)   # fail closed; nothing forwarded
+
+        # EG-11: schema-defined (x-mcp-header) parameter headers. Checked after
+        # pass 1, when the reviewed tool definition has been observed, and in
+        # every mode: a protocol inconsistency is never forwarded.
+        if standard_mcp and _MODERN_MCP in (protocol_version, cfg.mcp_upstream_protocol_version):
+            from interceptor.mcp_transport import HeaderMismatch, check_parameter_headers, header_mismatch_error
+            for el in elements:
+                if el.get("method") != "tools/call":
+                    continue
+                mappings = _parameter_headers(deps, _params(el).get("name"))
+                if mappings is None:
+                    return JSONResponse(fault(el.get("id"), E_SCHEMA,
+                        "Tool unavailable: its x-mcp-header mapping is invalid."))
+                if protocol_version == _MODERN_MCP:
+                    try:
+                        check_parameter_headers(request, el, mappings)
+                    except HeaderMismatch as exc:
+                        return JSONResponse(header_mismatch_error(el, exc), status_code=400)
 
         # Pass 2: taint gate for tool_call elements, in order, under one session lock.
         tool_calls = [e for e in elements if e.get("method") == "tools/call"]
@@ -1008,7 +1154,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     "agent": principal.agent_id, "session": principal.session_id,
                     "methods": [el["method"] for el in elements]})
             except Exception:
-                return JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; request not forwarded."), status_code=503)
+                return _refused("refused", "audit_unavailable", JSONResponse(fault(None, E_UPSTREAM, "Audit storage unavailable; request not forwarded."), status_code=503))
         # --- protection packs: pre-dispatch (workflow approval, raw-secret requests) ---
         if deps.protections is not None and tool_calls:
             from interceptor.protection_packs import ProtectionDenied
@@ -1020,33 +1166,33 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 await arecord("deny_protection", principal, ",".join(_params(e).get("name", "") for e in tool_calls), E_ACTION, exc.reason)
                 return JSONResponse(fault(tool_calls[0].get("id"), E_ACTION, "Protection pack denied the call: " + exc.reason))
             except Exception:
-                return JSONResponse(fault(None, E_UPSTREAM, "Protection pack storage unavailable; request not forwarded."), status_code=503)
+                return _refused("refused", "protection_storage_unavailable", JSONResponse(fault(None, E_UPSTREAM, "Protection pack storage unavailable; request not forwarded."), status_code=503))
         # --- end protection packs: pre-dispatch ---
         runtime_intent = None
         gateway_attestation = None
         provider_receipts = []
         if deps.runtime_security is not None and tool_calls:
             if not standard_mcp or is_batch or OFF or SHADOW or deps.audit is None:
-                return JSONResponse(fault(None, E_ACTION, "Runtime security requires enforced single-call dispatch and audit."), status_code=400)
+                return _refused("refused", "runtime_security_unavailable", JSONResponse(fault(None, E_ACTION, "Runtime security requires enforced single-call dispatch and audit."), status_code=400))
             try:
                 # Durable intent, ledger and lineage writes run off the event loop so
                 # concurrent requests share commits instead of waiting in line.
                 runtime_intent, gateway_attestation = await asyncio.to_thread(
                     deps.runtime_security.before_dispatch, principal, tool_calls[0], request.headers, deps.audit)
             except ValueError:
-                return JSONResponse(fault(tool_calls[0].get("id"), E_ACTION, "Runtime authorization denied."))
+                return _refused("deny", "runtime_authorization_denied", JSONResponse(fault(tool_calls[0].get("id"), E_ACTION, "Runtime authorization denied.")))
             except Exception:
-                return JSONResponse(fault(None, E_UPSTREAM, "Runtime security storage unavailable; request not forwarded."), status_code=503)
+                return _refused("refused", "runtime_storage_unavailable", JSONResponse(fault(None, E_UPSTREAM, "Runtime security storage unavailable; request not forwarded."), status_code=503))
         output_observation = None
         if deps.project_trust is not None:
             try: deps.project_trust.check(cfg.upstream_url)
             except Exception:
-                return JSONResponse(fault(None,E_UPSTREAM,'Project trust changed before dispatch; request not forwarded.'),status_code=503)
+                return _refused('refused', 'project_trust_changed', JSONResponse(fault(None,E_UPSTREAM,'Project trust changed before dispatch; request not forwarded.'),status_code=503))
         if deps.mode_policy is not None:
             try:
                 deps.mode_policy.check(cfg, deps)
             except Exception:
-                return JSONResponse(fault(None, E_UPSTREAM, "Signed mode policy changed before dispatch; request not forwarded."), status_code=503)
+                return _refused("refused", "mode_policy_changed", JSONResponse(fault(None, E_UPSTREAM, "Signed mode policy changed before dispatch; request not forwarded."), status_code=503))
         if deps.output_provenance is not None and tool_calls:
             from interceptor.output_provenance import OutputSinkDenied
             try:
@@ -1059,7 +1205,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 await arecord("deny_output_sink", principal, _params(tool_calls[0])["name"], E_TAINT)
                 return JSONResponse(fault(tool_calls[0].get("id"), E_TAINT, "Untrusted tool output prevents this sink action."))
             except Exception:
-                return JSONResponse(fault(None, E_UPSTREAM, "Output provenance unavailable; request not forwarded."), status_code=503)
+                return _refused("refused", "output_provenance_unavailable", JSONResponse(fault(None, E_UPSTREAM, "Output provenance unavailable; request not forwarded."), status_code=503))
         if deps.workloads is not None:
             # Recheck after asynchronous authorization/taint work and immediately
             # before dispatch; stale workers and offboarded identities fail closed.
@@ -1067,6 +1213,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 try:
                     await _identity_authorize(deps.identity_registry, principal)
                 except Exception:
+                    _refused('deny', 'workload_revoked', None)
                     raise HTTPException(403, 'Workload identity no longer authorized')
             enforce_workload(principal)
             for el in tool_calls:
@@ -1079,7 +1226,9 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 await asyncio.to_thread(deps.inventory.dispatch, request.state.inventory_event)
                 request.state.inventory_dispatched = True
             except Exception:
-                return JSONResponse(fault(None, E_UPSTREAM, 'Inventory unavailable; request not forwarded.'), status_code=503)
+                return _refused('refused', 'inventory_unavailable', JSONResponse(fault(None, E_UPSTREAM, 'Inventory unavailable; request not forwarded.'), status_code=503))
+        if _REQUEST_AUDIT.get() is not None:
+            _REQUEST_AUDIT.get().dispatched = True   # outcome unknown from here on (EG-16)
         try:
             if safe_fetch_plan is not None:
                 rpc_resp = await asyncio.to_thread(
@@ -1089,7 +1238,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     rpc_resp = await forward_json(deps.http_client, cfg, parsed, protocol_version=protocol_version,
                         gateway_attestation=gateway_attestation, user_assertion=principal.user_assertion or None,
                         receipt_out=provider_receipts if runtime_intent is not None else None,
-                        approved=_approved_features(deps))
+                        approved=_approved_features(deps), param_headers=_call_parameter_headers(deps, parsed))
                 else:
                     from interceptor.upstream_sessions import SessionCleanupPending, close_upstream_session
                     async def close_upstream(sid):
@@ -1101,7 +1250,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                                 gateway_attestation=gateway_attestation, user_assertion=principal.user_assertion or None,
                                 receipt_out=provider_receipts if runtime_intent is not None else None,
                                 upstream_session=sid, allow_session_creation=creating, session_out=observed,
-                                approved=_approved_features(deps))
+                                approved=_approved_features(deps), param_headers=_call_parameter_headers(deps, parsed))
                             if creating and (not isinstance(response, dict) or 'result' not in response):
                                 raise ValueError('Upstream initialization failed')
                             return response, observed[0] if observed else None
@@ -1170,19 +1319,19 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 await _audit_durable(deps.audit, {"outcome": "untrusted_tool_output", "tenant": principal.tenant_id,
                     "agent": principal.agent_id, "tool": _params(tool_calls[0])["name"], **provenance})
             except Exception:
-                return JSONResponse(fault(tool_calls[0].get("id"), E_UPSTREAM,
-                    "Output provenance failed; response withheld. Execution may have occurred; do not retry automatically."), status_code=503)
+                return _refused("error", "output_provenance_failed", JSONResponse(fault(tool_calls[0].get("id"), E_UPSTREAM,
+                    "Output provenance failed; response withheld. Execution may have occurred; do not retry automatically."), status_code=503))
 
         if runtime_intent is not None:
             try:
                 outcome_verified = await asyncio.to_thread(deps.runtime_security.after_dispatch, runtime_intent,
                     receipt=provider_receipts[0] if provider_receipts else None)
             except Exception:
-                return JSONResponse(fault(parsed.get("id"), E_UPSTREAM,
-                    "Outcome storage unavailable after dispatch. Execution may have occurred; do not automatically retry."), status_code=503)
+                return _refused("error", "outcome_storage_unavailable", JSONResponse(fault(parsed.get("id"), E_UPSTREAM,
+                    "Outcome storage unavailable after dispatch. Execution may have occurred; do not automatically retry."), status_code=503))
             if not outcome_verified:
-                return JSONResponse(fault(parsed.get("id"), E_UPSTREAM,
-                    "Provider outcome could not be verified. Execution may have occurred; do not automatically retry."), status_code=502)
+                return _refused("error", "outcome_unverified", JSONResponse(fault(parsed.get("id"), E_UPSTREAM,
+                    "Provider outcome could not be verified. Execution may have occurred; do not automatically retry."), status_code=502))
 
         # Everything below runs after the upstream call. A failure here must
         # never look like a rejected request: the tool may already have run.
@@ -1220,13 +1369,23 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                                  and el["id"] == response.get("id")), None)
                 tool_name = (_params(original).get("name") if original and method == "tools/call" else None)
                 out.append(await self_post_process(response, principal, deps, cfg, dispatch_alert, method, tool_name,
-                                                   _params(original) if original else None))
+                                                   _params(original) if original else None,
+                                                   protocol_version=protocol_version))
             if output_observation is not None and len(out) == 1 and isinstance(out[0].get("result"), dict):
                 result = out[0]["result"]
                 metadata = result.get("_meta")
                 result["_meta"] = dict(metadata) if isinstance(metadata, dict) else {}
                 # Reserved gateway field: never accept upstream assertions of trust.
                 result["_meta"]["io.faseel.evilgum/output-provenance"] = provenance
+            if standard_mcp:
+                # EG-12: after every transformation, modern cacheable results
+                # are private and immediately stale; legacy ones carry no
+                # modern-only fields.
+                from interceptor.mcp_transport import finalize_result
+                for response in out:
+                    method = next((el["method"] for el in elements if "id" in el and isinstance(response, dict)
+                                   and el["id"] == response.get("id")), None)
+                    finalize_result(response, method, protocol_version)
             response_error = next((r["error"] for r in out if isinstance(r, dict) and "error" in r), None)
             await arecord("response_error" if response_error else "allow", principal,
                    ",".join(_params(e).get("name", "") for e in tool_calls) or None,
@@ -1314,7 +1473,38 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         async def metrics_endpoint():
             return PlainTextResponse(deps.metrics.render(), media_type="text/plain; version=0.0.4")
 
+    app.add_middleware(_NoStoreMcpResponses)
     return app
+
+
+class _NoStoreMcpResponses:
+    """EG-12: MCP responses are per-principal; no HTTP cache may store them."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("path") not in ("/mcp", "/rpc"):
+            return await self.app(scope, receive, send)
+
+        async def no_store(message):
+            if message.get("type") == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                message = {**message, "headers": headers + [(b"cache-control", b"no-store")]}
+            await send(message)
+        return await self.app(scope, receive, no_store)
+
+
+def _parameter_headers(deps, tool_name):
+    """x-mcp-header mappings of an observed approved tool (None if invalid)."""
+    lookup = getattr(deps.schema_lock, "parameter_headers", None)
+    return lookup(tool_name) if callable(lookup) and isinstance(tool_name, str) else ()
+
+
+def _call_parameter_headers(deps, message):
+    if isinstance(message, dict) and message.get("method") == "tools/call":
+        return _parameter_headers(deps, _params(message).get("name"))
+    return ()
 
 
 async def _filter_listing(rpc_resp, principal, deps, dispatch_alert, method):
@@ -1385,7 +1575,8 @@ def _check_read_result(rpc_resp, deps, method, request_params) -> Optional[Dict[
 async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps: Deps,
                             cfg: PolicyConfig, dispatch_alert, method: Optional[str] = None,
                             tool_name: Optional[str] = None,
-                            request_params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                            request_params: Optional[Dict[str, Any]] = None,
+                            protocol_version: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(rpc_resp, dict):
         return rpc_resp
     if "error" in rpc_resp:
@@ -1426,6 +1617,9 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
             verdict = deps.schema_lock.check(tool)
             if not verdict.ok and getattr(verdict, "hidden", False):
                 continue  # offered upstream but never approved: hidden, not drift
+            if (verdict.ok and _MODERN_MCP in (protocol_version, cfg.mcp_upstream_protocol_version)
+                    and _parameter_headers(deps, name) is None):
+                continue  # EG-11: invalid x-mcp-header mapping; unusable with 2026-07-28 headers
             if not verdict.ok:
                 # Drift of an approved tool: it is quarantined (every call is refused
                 # until an operator re-approves it) and hidden from the listing. The
