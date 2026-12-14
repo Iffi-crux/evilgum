@@ -66,7 +66,15 @@ def text_leaves(payload, *, max_bytes=DEFAULT_MAX_BYTES, max_nodes=DEFAULT_MAX_N
     return leaves
 
 
-_ESCAPE=re.compile(r'\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))')
+# \uXXXX, \xXX and the short whitespace escapes \n \r \t (EG-14: these were
+# left literal, so doubly JSON-encoded text evaded rules that "\u000a" hit).
+_ESCAPE=re.compile(r'\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([nrt\\]))')
+_SHORT_ESCAPES={'n':'\n','r':'\r','t':'\t','\\':'\\'}
+
+
+def _unescape(match):
+    if match.group(3): return _SHORT_ESCAPES[match.group(3)]
+    return chr(int(match.group(1) or match.group(2),16))
 _BASE64=re.compile(r'(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])')
 
 
@@ -87,7 +95,7 @@ def detection_views(text,*,max_candidates=DEFAULT_MAX_DECODE_CANDIDATES,deadline
     for _ in range(6):
         _check_deadline(deadline)
         decoded=html.unescape(urllib.parse.unquote(current))
-        decoded=_ESCAPE.sub(lambda m:chr(int(m.group(1) or m.group(2),16)),decoded)
+        decoded=_ESCAPE.sub(_unescape,decoded)
         pieces=[]; last=0; count=0
         for match in _BASE64.finditer(decoded):
             count+=1

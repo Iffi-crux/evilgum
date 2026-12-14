@@ -1,0 +1,22 @@
+{
+  "version": "eg14-v2",
+  "created": "2026-12-15",
+  "salt": "eg14-v2-2026-12-15",
+  "holdout_percent": 60,
+  "corpus_sha256": {
+    "tests/fixtures/phase10_external.json": "3e83bdf3d6bf5e68f920e72be460930e665652ee33599ceea9dd5c6be4fa4193",
+    "tests/fixtures/phase10_agentbench.json": "da883848112bcd74446fafae4ab0d660b937fffbb9b681345a1b914a89d5d279"
+  },
+  "source_sha256": {
+    "detector/prompt_injection.py": "c8b0c9e43672ed8590b5802f5a61ce93804c193f88a04ab34a856db52c5b7f4b",
+    "detector/evaluation_v2.py": "e5d66e0ffa8253f627554fc7f626f78b2acb311e8f6a2f1b3db75b2989e5da60"
+  },
+  "holdout_ids_sha256": "6beeb3acd5b81c8f6c100045be5f244c18a64974c746348063323ad01f1abdd0",
+  "thresholds": {
+    "recall_min": 0.8,
+    "fpr_max": 0.05,
+    "uninspected_max": 0,
+    "p95_ms_max": 50
+  },
+  "procedure": "Freeze written before the first v2 run. Rule changes may use the development split only; holdout results are reported, never tuned on. Both corpora are public and were evaluated before (Phase 10), so the holdout is independent of v2 development but is not a private blind set."
+}

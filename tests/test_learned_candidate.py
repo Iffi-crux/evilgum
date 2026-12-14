@@ -127,7 +127,22 @@ def test_class_label_reversal_rejected_even_with_updated_hash(tmp_path):
 
 def test_experiment_freeze_and_label_integrity():
     from pathlib import Path
-    corpus, freeze = load_frozen(Path(__file__).resolve().parents[1])
+    root = Path(__file__).resolve().parents[1]
+    freeze = json.loads((root / 'tests/fixtures/phase10_learned_freeze.json').read_bytes())
+    # The learned experiment is an immutable record pinned to the signature
+    # detector of its day. EG-14 later fixed an escape-decoding bug in
+    # detector/prompt_injection.py, so that one pin no longer matches and the
+    # frozen evaluator must refuse; every other pin must still hold. A new
+    # learned run needs its own new freeze (see detector/evaluation_v2.py).
+    changed = [rel for rel, expected in freeze['source_sha256'].items()
+               if (root / rel).exists() and hashlib.sha256((root / rel).read_bytes()).hexdigest() != expected]
+    assert changed in ([], ['detector/prompt_injection.py'])
+    if changed:
+        with pytest.raises(ValueError, match='experiment source changed: detector/prompt_injection.py'):
+            load_frozen(root)
+    raw = (root / 'tests/fixtures/phase10_agentbench.json').read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == freeze['corpus_sha256']
+    corpus = json.loads(raw)
     assert len(corpus['samples']) == 182
     assert sum(s['label'] for s in corpus['samples']) == 142
     assert freeze['thresholds']['recall_min'] == .8
