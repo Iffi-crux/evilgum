@@ -2,7 +2,8 @@
 
 The engine is deliberately provider-neutral. Each tool has a strict binding that
 extracts an action and named resource coordinates from its arguments. Grants are
-tenant and agent scoped; explicit denies win. Full arguments are never retained.
+tenant and agent scoped; explicit denies win. Full arguments are never retained,
+and bound values reach audit data only as opaque references (EG-05, audit_schema).
 """
 from __future__ import annotations
 
@@ -28,6 +29,44 @@ class ActionPolicyError(ValueError):
     pass
 
 
+# Every top-level field a policy document may carry. Anything else is refused at
+# load time and by the admin route (EG-01): a misspelled section such as
+# "containmnet" must never be dropped silently and leave a protection off.
+POLICY_FIELDS = frozenset({"enabled", "version", "bindings", "rules", "waf_exemptions", "containment",
+                           "acceptance_tests"})
+# What the live admin route may write: acceptance tests belong to signed policies only.
+EDITABLE_POLICY_FIELDS = POLICY_FIELDS - {"acceptance_tests"}
+# Advertised by GET /admin/security/action-policy so a portal of another version
+# can refuse an edit this gateway cannot store instead of failing it (mixed versions).
+POLICY_CAPABILITIES = ("containment", "waf_exemptions", "if_match", "strict_fields")
+
+
+def validate_document(document: Any, *, editable: bool = False) -> "ActionPolicyEngine":
+    """The one strict validator for policy documents (file load, signed load, admin edits).
+
+    Returns the engine built from the document; raises ActionPolicyError with a
+    message naming the first problem. ``editable`` additionally refuses fields the
+    live admin route must not write."""
+    if not isinstance(document, Mapping):
+        raise ActionPolicyError("action policy root must be an object")
+    if editable:
+        unknown = sorted(str(key) for key in document if key not in EDITABLE_POLICY_FIELDS)
+        if unknown:
+            raise ActionPolicyError("unknown field(s) %s; allowed fields: %s"
+                                    % (", ".join(unknown), ", ".join(sorted(EDITABLE_POLICY_FIELDS))))
+    return ActionPolicyEngine(document)
+
+
+def referenced_tools(engine: "ActionPolicyEngine") -> set:
+    """Every exact tool name a policy's bindings, WAF exemptions and containment refer to. Pure."""
+    names = set(engine.bindings) | set(engine.waf_exemptions)
+    section = engine.containment.document()
+    names |= set(section.get("trusted_output_tools", ()))
+    names |= set(section.get("destinations", {}))
+    names |= set(section.get("private_sources", ()))
+    return names
+
+
 # Every key a tool binding may carry. Anything else is rejected at load time:
 # a misspelled guard (for example "require_workflow_aproval") must never be
 # silently ignored and leave a tool unprotected.
@@ -47,13 +86,14 @@ class ActionDecision:
     resources: tuple[tuple[str, str], ...] = ()
     policy_version: str = "disabled"
 
-    def audit_detail(self) -> str:
-        return json.dumps({
-            "reason": self.reason,
-            "action": self.action,
-            "resources": dict(self.resources),
-            "policy_version": self.policy_version,
-        }, sort_keys=True, separators=(",", ":"))
+    def audit_detail(self, reference=None, known_actions: frozenset = frozenset()) -> str:
+        """Reporting view of this decision (EG-05): field names, a typed reason and
+        policy vocabulary only. Bound values never appear; with ``reference`` (a
+        keyed, tenant-scoped value -> opaque reference function, see
+        interceptor.audit_schema.decision_detail) they appear as references. The
+        values themselves stay on this object for enforcement, in memory."""
+        from interceptor.audit_schema import render_decision
+        return render_decision(self, reference, known_actions)
 
 
 def _path(value: Mapping[str, Any], dotted: str) -> Any:
@@ -103,6 +143,12 @@ def bind_identity(pattern: str, identity: Mapping[str, str] | None) -> str | Non
 class ActionPolicyEngine:
     def __init__(self, document: Mapping[str, Any] | None = None):
         document = document or {"enabled": False, "version": "disabled"}
+        if not isinstance(document, Mapping):
+            raise ActionPolicyError("action policy root must be an object")
+        unknown = sorted(str(key) for key in document if key not in POLICY_FIELDS)
+        if unknown:
+            raise ActionPolicyError("unknown field(s) %s; allowed fields: %s"
+                                    % (", ".join(unknown), ", ".join(sorted(POLICY_FIELDS))))
         if type(document.get("enabled", False)) is not bool:
             raise ActionPolicyError("enabled must be a boolean")
         self.enabled = document.get("enabled", False)

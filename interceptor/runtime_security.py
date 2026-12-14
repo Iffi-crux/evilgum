@@ -136,9 +136,12 @@ class RuntimeSecurity:
                     raise ValueError('CI delegation target or lifetime denied')
         intent_id = str(uuid.uuid4())
         # Audit must succeed before spending a one-time authorization.
+        # Reporting view only (EG-05): field names and opaque references, never values.
+        from interceptor.audit_schema import decision_detail
         audit.append({"outcome": "authorized_intent", "intent_id": intent_id,
                       "tenant": principal.tenant_id, "agent": principal.agent_id,
-                      "tool": tool, "detail": decision.audit_detail()})
+                      "tool": tool, "detail": decision_detail(self.policy, tool, decision,
+                                                              principal.tenant_id, audit)})
         coordinates = dict(provider=self.provider, tenant=principal.tenant_id, agent=principal.agent_id,
             tool=tool, action=decision.action, resources=dict(decision.resources),
             resource_digest=argument_digest(dict(decision.resources)), argument_digest=argument_digest(arguments),

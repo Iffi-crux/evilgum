@@ -429,12 +429,15 @@ async def test_every_read_and_get_decision_is_audited_without_content(gateway):
     await session.rpc("prompts/get", name="jailbreak")
     decisions = [(r["outcome"], r["tool"], r["detail"].split(" ")[0]) for r in audit.records
                  if r.get("outcome", "").startswith(("allow_resource", "deny_resource", "allow_prompt", "deny_prompt"))]
-    assert decisions == [("allow_resource", "resources/read", README["uri"]),
-                         ("deny_resource", "resources/read", PRIVATE["uri"]),
-                         ("allow_prompt", "prompts/get", "summarize"),
-                         ("deny_prompt", "prompts/get", "jailbreak")]
+    # EG-05: approved pins are recorded by name; names the caller chose (unapproved
+    # URI or prompt) only as an opaque reference.
+    assert [d[:2] for d in decisions] == [("allow_resource", "resources/read"), ("deny_resource", "resources/read"),
+                                          ("allow_prompt", "prompts/get"), ("deny_prompt", "prompts/get")]
+    assert decisions[0][2] == README["uri"] and decisions[2][2] == "summarize"
+    assert all(d[2].startswith(("ref:", "eref:")) for d in (decisions[1], decisions[3]))
     text = json.dumps(audit.records)
     assert SECRET not in text and "confidential-topic" not in text
+    assert PRIVATE["uri"] not in text and "jailbreak" not in text
 
 
 @pytest.mark.asyncio

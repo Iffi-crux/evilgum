@@ -286,7 +286,7 @@ class WorkflowApprovalGuard:
                         "tenant": tenant,
                         "agent": agent,
                         "tool": tool,
-                        "action": action,
+                        # No "action": it can be a tool-argument value (EG-05).
                         "workflow_id": workflow_id,
                         "run_id": run_id,
                         "execution_path": "internal_agent",

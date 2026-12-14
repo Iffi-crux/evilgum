@@ -31,6 +31,7 @@ from interceptor.config import PolicyConfig
 from interceptor.auth import JwtVerifier, Principal, AuthError, require_admin
 from interceptor.taint import TaintEngine, TaintLevel
 from interceptor.containment import private_scope
+from interceptor import audit_schema
 from interceptor.rbac import RbacEngine
 from interceptor.rate_limiter import RedisTokenBucketRateLimiter
 from interceptor.schema_lock import SchemaLock
@@ -480,17 +481,27 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
 
     async def _authorize_source_read(principal: Principal, el: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """resources/read and prompts/get: approval pin, identity role, bounded
-        arguments. Every decision is audited with the URI or prompt name only."""
+        arguments. Every decision is audited without content (EG-05): an approved
+        exact URI or prompt name (operator configuration) by name, anything the
+        caller chose (unapproved names, template-expanded URIs) as an opaque
+        tenant-scoped reference. Prompt arguments are never recorded."""
         req_id = el.get("id")
         method = el["method"]
         params = _params(el)
         reading = method == "resources/read"
         target = _read_target(el)
-        detail = target[:512] if isinstance(target, str) else "invalid"
         kind = "resource" if reading else "prompt"
+        pinned = getattr(deps.schema_lock, "resource_locks" if reading else "prompt_locks", None) or {}
+
+        def target_detail() -> str:
+            if not isinstance(target, str):
+                return "invalid"
+            if target in pinned:
+                return target[:512]
+            return audit_schema.reference_text(deps.audit, principal.tenant_id, target)
 
         def deny(code: int, reason: str, *, enforce_always: bool = False):
-            record("deny_" + kind, principal, method, code, f"{detail} ({reason})")
+            record("deny_" + kind, principal, method, code, f"{target_detail()} ({reason})")
             denial = fault(req_id, code, f"ANTI_GRAVITY_INTERCEPT: {reason}")
             return denial if enforce_always else blocks(denial)
 
@@ -524,6 +535,9 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                    else deps.schema_lock.check_prompt_get(target, params.get("arguments")))
         if not verdict.ok:
             return deny(E_SCHEMA, verdict.reason)
+        detail = target_detail()
+        if reading and verdict.reason == "template":
+            detail += " (template)"
         await arecord("allow_" + kind, principal, method, 0, detail)
         return None
 
@@ -658,7 +672,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             enforce_oauth_tool_scope(principal, tool_name)
         # Exact action/resource authorization is layered after coarse tool-name
         # RBAC. It is opt-in for migration, but fail-closed for every bound tool
-        # once enabled. Full arguments are never copied into audit detail.
+        # once enabled. Arguments and bound values are never copied into audit
+        # detail: field names and opaque references only (EG-05, audit_schema).
         if deps.action_policy is not None:
             binding = deps.action_policy.bindings.get(tool_name, {})
             if (binding.get("require_approval") or binding.get("require_delegation") or binding.get("require_workflow_approval") or "sensitive_data" in binding or "transaction_policy" in binding or "ci_scope" in binding or 'engagement_scope' in binding) and deps.runtime_security is None:
@@ -666,13 +681,15 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             decision = deps.action_policy.authorize(
                 principal.tenant_id, principal.agent_id, tool_name, arguments, identity=principal.identity)
             if not decision.allowed:
-                await arecord("deny_action", principal, tool_name, E_ACTION, decision.audit_detail())
+                await arecord("deny_action", principal, tool_name, E_ACTION, audit_schema.decision_detail(
+                    deps.action_policy, tool_name, decision, principal.tenant_id, deps.audit))
                 d = blocks(fault(req_id, E_ACTION,
                     "ANTI_GRAVITY_INTERCEPT: Exact action/resource authorization denied."))
                 if d is not None:
                     return d
             elif deps.action_policy.enabled:
-                await arecord("allow_action", principal, tool_name, 0, decision.audit_detail())
+                await arecord("allow_action", principal, tool_name, 0, audit_schema.decision_detail(
+                    deps.action_policy, tool_name, decision, principal.tenant_id, deps.audit))
         needs_observation = getattr(deps.schema_lock, "needs_observation", None)
         if transport is not None and callable(needs_observation) and needs_observation(tool_name):
             await reverify_pins(principal, tool_name, transport)
@@ -833,7 +850,11 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     decision = deps.action_policy.authorize(principal.tenant_id, principal.agent_id,
                         tool, _params(element).get('arguments', {}), identity=principal.identity)
                     if decision.allowed:
-                        action, version = decision.action, deps.action_policy.version
+                        # The inventory feeds the portal activity view: policy-named
+                        # actions by name, an action taken from arguments by reference.
+                        action = audit_schema.report_action(deps.action_policy, tool, decision.action,
+                                                            principal.tenant_id, deps.audit)
+                        version = deps.action_policy.version
                 event = await asyncio.to_thread(deps.inventory.begin, principal, method=element['method'], tool=tool,
                     action=action, policy_version=version, provider='gateway-safe-fetch'
                     if deps.safe_fetch is not None and deps.safe_fetch.handles(tool or '') else cfg.upstream_url,

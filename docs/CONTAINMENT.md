@@ -103,5 +103,7 @@ session's taint. It never taints the session itself.
   unlisted outbound tool is still governed by taint and RBAC, not by this.
 - The private-data rule is per session. Data carried across sessions, for
   example written somewhere and read back later, is out of scope.
-- Hosted workspaces cannot configure this yet. The portal's tool-rules editor
-  rebuilds the policy and would drop the section until it is added there.
+- Hosted workspaces configure this in the portal (Containment and Canary
+  secrets cards). New hosted workspaces start with output marking on. The
+  portal makes canaries itself and shows each value once; `trusted_output_tools`
+  is kept on save but has no portal control.

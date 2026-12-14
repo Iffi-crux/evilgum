@@ -107,20 +107,38 @@ def create_runtime_admin(deps):
 
     @router.get("/action-policy")
     async def read_action_policy(request: Request):
+        from interceptor.action_policy import POLICY_CAPABILITIES
         principal = request.state.principal
         document = mutable_policy().document()
         if any(rule.get("tenant") != principal.tenant_id for rule in document["rules"]):
             raise HTTPException(403, "Policy covers another tenant")
-        return reply({"policy": document, "sha256": digest(document)})
+        return reply({"policy": document, "sha256": digest(document), "capabilities": list(POLICY_CAPABILITIES)})
+
+    def expected_revision(request):
+        """The digest from If-Match, or None when absent (older portals). Malformed is refused."""
+        value = request.headers.get("if-match")
+        if value is None:
+            return None
+        value = value.strip()
+        if value.startswith("W/"):
+            raise HTTPException(400, "If-Match must be a strong policy digest")
+        value = value.strip('"')
+        if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            raise HTTPException(400, "If-Match must be the policy sha256 from GET /admin/security/action-policy")
+        return value
 
     @router.put("/action-policy")
     async def replace_action_policy(request: Request):
-        # Replaces the whole policy for this tenant. Validated completely before
-        # anything is written; audited before the change; written atomically,
+        # Replaces the whole policy for this tenant. Validated completely (one
+        # shared strict validator, EG-01) before anything is written; checked
+        # against the editor's revision (If-Match, EG-03) under the write lock;
+        # audited before the change; published durably and atomically (EG-02),
         # then swapped in place so every component sees it on the next call.
-        from interceptor.action_policy import ActionPolicyEngine, ActionPolicyError
+        from interceptor.action_policy import ActionPolicyError, referenced_tools, validate_document
+        from interceptor import policy_store
         principal = request.state.principal
         policy = mutable_policy()
+        expected = expected_revision(request)
         raw = bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
@@ -130,20 +148,20 @@ def create_runtime_admin(deps):
             document = json.loads(raw)
         except (ValueError, TypeError):
             raise HTTPException(400, "Policy must be JSON")
-        if not isinstance(document, dict) or set(document) - {"enabled", "version", "bindings", "rules"}:
-            raise HTTPException(400, "Policy fields must be enabled, version, bindings and rules")
+        if not isinstance(document, dict):
+            raise HTTPException(400, "Policy must be a JSON object")
         if document.get("enabled") is not True:
             raise HTTPException(400, "The policy must stay enabled")
         try:
-            candidate = ActionPolicyEngine(document)
+            candidate = validate_document(document, editable=True)
         except (ActionPolicyError, TypeError, AttributeError) as exc:
             raise HTTPException(400, "Invalid policy: " + str(exc)[:200])
         if any(rule["tenant"] != principal.tenant_id for rule in candidate.rules):
             raise HTTPException(403, "Every rule must name exactly this tenant")
         pinned = set(getattr(deps.schema_lock, "locks", {}) or {})
-        unknown = sorted(set(candidate.bindings) - pinned)
+        unknown = sorted(referenced_tools(candidate) - pinned)
         if unknown:
-            raise HTTPException(400, "Bindings name tools that are not approved: " + ", ".join(unknown)[:200])
+            raise HTTPException(400, "Policy names tools that are not approved: " + ", ".join(unknown)[:200])
         workflow = getattr(getattr(deps, "protections", None), "workflow", None)
         for tool, binding in candidate.bindings.items():
             if binding.get("require_workflow_approval") and workflow is None:
@@ -152,21 +170,25 @@ def create_runtime_admin(deps):
                 raise HTTPException(400, "Guarded bindings need runtime security")
         normalized = candidate.document(); sha = digest(normalized)
         async with policy_lock:
+            if expected is not None and digest(policy.document()) != expected:
+                raise HTTPException(409, "The policy changed since it was loaded; reload it and apply your edit again")
             audit(principal, "operator_replace_action_policy", "%s:%s" % (candidate.version, sha))
-            target = _Path(_os.environ["ACTION_POLICY_PATH"])
-            temporary = target.with_name("." + target.name + ".new")
+            data = (json.dumps(normalized, sort_keys=True, indent=1) + "\n").encode()
             try:
-                with open(temporary, "w", encoding="utf-8") as handle:
-                    json.dump(normalized, handle, sort_keys=True, indent=1)
-                    handle.flush(); _os.fsync(handle.fileno())
-                _os.chmod(temporary, 0o600)
-                if target.exists():
-                    _os.replace(target, target.with_name(target.name + ".previous"))
-                _os.replace(temporary, target)
+                policy_store.publish(_os.environ["ACTION_POLICY_PATH"], data)
+            except policy_store.PolicyStoreUncertain:
+                # The file holds the complete new policy: serve what a restart would load.
+                policy.replace(normalized)
+                raise HTTPException(503, "Policy saved but storage sync is uncertain; reload and check it")
             except OSError:
                 raise HTTPException(503, "Policy storage unavailable; policy unchanged")
             policy.replace(normalized)
-        return reply({"version": candidate.version, "sha256": sha})
+            try:
+                audit(principal, "operator_action_policy_committed", "%s:%s" % (candidate.version, sha))
+                committed = True
+            except HTTPException:
+                committed = False   # the change stands; the pre-change record already names it
+        return reply({"version": candidate.version, "sha256": sha, "commit_recorded": committed})
     # --- end live action policy ---
 
     @router.post("/approvals")
