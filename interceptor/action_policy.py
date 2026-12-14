@@ -16,6 +16,7 @@ from interceptor.sensitive_actions import validate_sensitive_policy
 from interceptor.erp_workflow import validate_transaction_policy, validate_transaction
 from interceptor.ci_adapter import validate_ci_scope, validate_ci_arguments, FIELDS as CI_FIELDS
 from interceptor.engagement_scope import validate_scope, enforce_scope, FIELDS as ENGAGEMENT_FIELDS
+from interceptor.containment import Containment, ContainmentError
 
 
 # Ingress WAF rule categories a tool may be exempted from (mesh.semantic_waf.RULE_CATEGORIES).
@@ -109,6 +110,11 @@ class ActionPolicyEngine:
         self.bindings = document.get("bindings", {}) or {}
         self.rules = document.get("rules", []) or []
         self.waf_exemptions = document.get("waf_exemptions", {}) or {}
+        try:
+            # Model-free containment (interceptor/containment.py); independent of "enabled".
+            self.containment = Containment(document.get("containment") or {})
+        except ContainmentError as error:
+            raise ActionPolicyError(str(error)) from None
         self._validate()
 
     @classmethod
@@ -207,6 +213,8 @@ class ActionPolicyEngine:
         document = {"enabled": self.enabled, "version": self.version, "bindings": self.bindings, "rules": self.rules}
         if self.waf_exemptions:
             document["waf_exemptions"] = self.waf_exemptions
+        if self.containment.document():
+            document["containment"] = self.containment.document()
         return json.loads(json.dumps(document))
 
     def waf_skip(self, tool: str) -> frozenset:
@@ -225,7 +233,7 @@ class ActionPolicyEngine:
         # One dict update: readers see the old or the new policy, never a mix.
         self.__dict__.update({"enabled": fresh.enabled, "version": fresh.version,
                               "bindings": fresh.bindings, "rules": fresh.rules,
-                              "waf_exemptions": fresh.waf_exemptions})
+                              "waf_exemptions": fresh.waf_exemptions, "containment": fresh.containment})
 
     def coordinates(self, tool: str, arguments: Any) -> tuple[str, dict[str, str]]:
         """The action and named resources a bound tool call addresses.

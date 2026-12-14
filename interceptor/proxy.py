@@ -29,7 +29,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from interceptor.config import PolicyConfig
 from interceptor.auth import JwtVerifier, Principal, AuthError, require_admin
-from interceptor.taint import TaintEngine
+from interceptor.taint import TaintEngine, TaintLevel
+from interceptor.containment import private_scope
 from interceptor.rbac import RbacEngine
 from interceptor.rate_limiter import RedisTokenBucketRateLimiter
 from interceptor.schema_lock import SchemaLock
@@ -894,6 +895,10 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         if standard_mcp and OFF:
             for el in tool_calls:
                 enforce_oauth_tool_scope(principal, _params(el).get("name", ""))
+        containment = getattr(deps.action_policy, "containment", None)
+        if containment is not None and not containment.active:
+            containment = None
+        contained = None
         if (tool_calls or source_reads) and not OFF:
             try:
                 lock_cm = deps.taint.get_lock(session_id)
@@ -922,6 +927,17 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         if not permitted:
                             denied_el = el
                             break
+                        if containment is not None:
+                            # Model-free containment: destinations, canaries, private-data flow.
+                            scope = private_scope(session_id)
+                            private = bool(containment.private_sources) and \
+                                await deps.taint.get_level(scope) == TaintLevel.TAINTED
+                            verdict = containment.check_call(name, params.get("arguments"), private_read=private)
+                            if verdict is not None:
+                                contained = (el, verdict)
+                                break
+                            if containment.is_private_source(name):
+                                await deps.taint.mark_tainted(scope)
             except Exception as exc:
                 logger.error("taint backend down, failing closed: %s", exc)
                 return JSONResponse(fault(None, E_TAINT, "ANTI_GRAVITY_INTERCEPT: IFC engine unavailable — denied (fail-closed)."), status_code=503)
@@ -932,6 +948,13 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 await arecord("deny_taint", principal, denied_name, E_TAINT, msg)
                 d = blocks(fault(denied_el.get("id"), E_TAINT,
                     "ANTI_GRAVITY_INTERCEPT: Cross-boundary exfiltration attempt blocked."))
+                if d is not None:
+                    return JSONResponse(d)
+            if contained is not None:
+                el, verdict = contained
+                dispatch_alert(verdict.alert, f"{verdict.code} on '{verdict.tool}' in session '{session_id}'")
+                await arecord("deny_containment", principal, verdict.tool, E_ACTION, verdict.code)
+                d = blocks(fault(el.get("id"), E_ACTION, "Evilgum containment: " + verdict.message))
                 if d is not None:
                     return JSONResponse(d)
             # A flow exception permitted a call the value check would otherwise
@@ -1404,6 +1427,15 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
 
     # tools/call response: egress redaction (AG-09), off the event loop.
     scan_async = getattr(deps.waf, "scan_egress_async", None)
-    if scan_async is not None:
-        return await scan_async(rpc_resp)
-    return deps.waf.scan_egress(rpc_resp)
+    scanned = await scan_async(rpc_resp) if scan_async is not None else deps.waf.scan_egress(rpc_resp)
+    if method not in ("tools/call", "resources/read"):
+        return scanned
+    return _mark_untrusted(scanned, deps, tool_name if method == "tools/call" else None)
+
+
+def _mark_untrusted(rpc_resp, deps, tool_name):
+    """Wrap returned text as untrusted data when the workspace's containment asks for it."""
+    containment = getattr(deps.action_policy, "containment", None)
+    if containment is None or not containment.mark_output or not isinstance(rpc_resp, dict) or "error" in rpc_resp:
+        return rpc_resp
+    return containment.wrap_output(rpc_resp, tool_name)
