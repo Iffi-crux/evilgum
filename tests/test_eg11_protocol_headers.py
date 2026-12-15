@@ -70,7 +70,7 @@ def gateway(build):
     async def _gateway(client_version, upstream_version, *, sse=False, tools=TOOLS, resources=(), prompts=()):
         upstream = StrictUpstream(tools=tools, resources=resources, prompts=prompts, sse=sse)
         up = httpx.AsyncClient(transport=upstream.transport())
-        app, deps, _, priv = build(roles={"agent-1": [t["name"] for t in tools]}, upstream=up,
+        app, deps, _, priv = build(roles={"agent-1": [t["name"] for t in tools] + ["resource:*", "resource-template:*", "prompt:*"]}, upstream=up,
                                    schema_locks={t["name"]: compute_hash(t) for t in tools},
                                    cfg_overrides={"mcp_upstream_protocol_version": upstream_version})
         deps.schema_lock.prompt_locks.update({p["name"]: compute_prompt_hash(p) for p in prompts})

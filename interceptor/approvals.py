@@ -52,6 +52,26 @@ class ApprovalStore:
         if kind not in {'agent','tool','tenant','session'}: raise ValueError('revocation kind must be agent, tool, tenant or session')
         with self._db() as db:
             return db.execute('DELETE FROM emergency_revocations WHERE tenant=? AND kind=? AND value=?',(tenant,kind,value)).rowcount==1
+    def active_stop(self,tenant,agent,session=None,tools=()):
+        """EG-07: the kind of the emergency stop covering this caller, or None.
+
+        Principal-wide kinds (tenant, agent, session) first; then a tool stop on any of ``tools``."""
+        db=self._db()
+        try:
+            rows={(k,v) for k,v in db.execute(
+                'SELECT kind,value FROM emergency_revocations WHERE tenant=? AND kind IN (?,?,?,?)',
+                (tenant,'tenant','agent','session','tool'))}
+        finally:
+            db.close()
+        if any(k=='tenant' for k,_ in rows): return 'tenant'
+        if ('agent',agent) in rows: return 'agent'
+        if session and ('session',session) in rows: return 'session'
+        if any(('tool',t) in rows for t in tools): return 'tool'
+        return None
+    def stopped_tools(self,tenant):
+        """EG-07: tools under a tool stop in this tenant (hidden from tools/list)."""
+        with self._db() as db:
+            return {v for (v,) in db.execute('SELECT value FROM emergency_revocations WHERE tenant=? AND kind=?',(tenant,'tool'))}
     def revoke_agent_approvals(self,tenant,agent):
         with self._db() as db:
             db.execute('UPDATE approvals SET revoked=1 WHERE tenant=? AND agent=?',(tenant,agent))

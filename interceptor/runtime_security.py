@@ -9,6 +9,14 @@ from interceptor.approvals import argument_digest
 from interceptor.sensitive_actions import classify_arguments
 
 
+class _Stops:
+    """The stop sources of this runtime, in the shape emergency_stop expects."""
+
+    def __init__(self, runtime):
+        self.runtime_security = runtime
+        self.revocation_coordinator = None
+
+
 class RuntimeSecurity:
     def __init__(self, policy, approvals, delegations, outcomes, *, attestor=None, provider=None, receipt_verifier=None,
                  call_graph=None, revocation_coordinator=None, effect_reconciler=None,
@@ -89,7 +97,13 @@ class RuntimeSecurity:
                                          identity=getattr(principal, "identity", None))
         if not decision.allowed:
             raise ValueError("action denied")
-        if self.approvals.is_revoked(principal.tenant_id, principal.agent_id, tool, session=session_id):
+        # EG-07: the same stop decision the proxy makes before dispatch (defence in depth).
+        from interceptor import emergency_stop
+        try:
+            stopped = emergency_stop.active_stop(_Stops(self), principal, [tool])
+        except emergency_stop.StopUnavailable:
+            raise RuntimeError("emergency stop store unavailable") from None
+        if stopped is not None:
             raise ValueError("emergency revocation active")
         binding = self.policy.bindings[tool]
         wf_grant_id = None
@@ -134,6 +148,12 @@ class RuntimeSecurity:
                         hop['exp']-hop['iat']>limit or hop['iat']>int(self.delegations.clock())
                         for hop in delegation_chain)):
                     raise ValueError('CI delegation target or lifetime denied')
+        # EG-17: a receipt-required tool is dispatched only when a provider receipt
+        # can be verified; otherwise completion could never be proven.
+        from interceptor.action_policy import receipt_requirement
+        receipt_deadline = receipt_requirement(binding)
+        if receipt_deadline is not None and self.receipt_verifier is None:
+            raise ValueError("receipt-required tool needs pinned provider receipt keys")
         intent_id = str(uuid.uuid4())
         # Audit must succeed before spending a one-time authorization.
         # Reporting view only (EG-05): field names and opaque references, never values.
@@ -146,7 +166,11 @@ class RuntimeSecurity:
             tool=tool, action=decision.action, resources=dict(decision.resources),
             resource_digest=argument_digest(dict(decision.resources)), argument_digest=argument_digest(arguments),
             policy_version=decision.policy_version)
-        self.outcomes.intend(intent_id, principal.tenant_id, json.dumps(coordinates, sort_keys=True))
+        if receipt_deadline is None:
+            self.outcomes.intend(intent_id, principal.tenant_id, json.dumps(coordinates, sort_keys=True))
+        else:
+            self.outcomes.intend(intent_id, principal.tenant_id, json.dumps(coordinates, sort_keys=True),
+                                 receipt_deadline_seconds=receipt_deadline)
         approval_id = None
         if approval_required:
             ok, reason, approval_id = self.approvals.consume_with_evidence(headers.get("x-evilgum-approval", ""),
@@ -190,6 +214,8 @@ class RuntimeSecurity:
 
     def after_dispatch(self, intent_id, *, failed=False, receipt=None):
         # Timeout can follow a completed side effect. Never automatically retry.
+        # EG-17: COMPLETED only from a verified receipt; a provider answer without
+        # one is ACCEPTED (not proof); a failure or a rejected receipt is UNKNOWN.
         if receipt is not None and not failed:
             try:
                 self.reconcile_receipt(intent_id, receipt)

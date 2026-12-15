@@ -74,7 +74,7 @@ Every tool call passes through the gateway first, which checks: *is this identit
 | **Identity** | Asymmetric JWT (RS256/ES256), enforced `exp`/`aud`/`iss`; refuses to start on weak config |
 | **Authorization** | Per-tool RBAC, scope-based admin, cryptographic capability tokens (macaroons) that only attenuate |
 | **Information-flow control** | Capability taint blocks read-then-exfiltrate chains; optional value-level tracking of source data into sinks |
-| **Rug-pull prevention** | Calls require a verified pin; detected metadata drift quarantines the tool on subsequent listing |
+| **Rug-pull prevention** | Calls require an approved pin matched against the live tool listing. A changed description, input/output schema or annotations quarantines the tool when a listing is observed. High-impact tools are re-observed before a call once their observation is older than 5 minutes (`SCHEMA_PIN_MAX_AGE_SECONDS`), and fail closed if that refresh is unavailable. Pins cover advertised metadata only: a server can change what a tool does without changing its schema, and no schema check detects that |
 | **DLP & WAF** | PII redaction on tool responses; injection / SSRF / traversal / log4j signatures with a recursive decoder |
 | **Transport & resilience** | Verified mTLS, secrets from env/KMS, **fail-closed** on backend outage |
 | **Observability** | Hash-chained **tamper-evident audit log**, Prometheus metrics, real-time exfil/rug-pull alerts |
@@ -100,7 +100,7 @@ evilgum --version
 evilgum init-config --directory ./deployment
 ```
 
-For an actual deployment, follow [PHASE1-OPERATIONS.md](PHASE1-OPERATIONS.md). Production uses /mcp; /rpc is disabled. Configure trusted JWT eg_epoch claims, review tenant grants and pins, then complete tools/list before calls. The one-worker deployment uses durable local SQLite storage.
+For an actual deployment, follow [PHASE1-OPERATIONS.md](PHASE1-OPERATIONS.md). Production uses /mcp; /rpc is disabled. Configure trusted JWT eg_epoch claims, review tenant grants and pins, then complete tools/list before calls. The one-worker deployment uses durable local SQLite storage. Stateful upstream sessions (`MCP_UPSTREAM_STATEFUL_EXPERIMENTAL=true`) are experimental and off by default; see [docs/EG-24-25-PINS-AND-SESSIONS.md](docs/EG-24-25-PINS-AND-SESSIONS.md).
 
 ## Open-core
 

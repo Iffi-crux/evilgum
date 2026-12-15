@@ -22,7 +22,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import jwt  # PyJWT
@@ -65,15 +65,40 @@ class Principal:
     # The person behind an admin change made through the hosted portal (eg_actor claim
     # of a portal-signed admin token); recorded in the audit next to agent_id.
     actor: str = ""
+    # EG-13: verified task context (eg_task claim of the verified token). It selects a
+    # taint scope only when cfg.task_isolation is on; session_id (revocation) and
+    # scope_id (rate limits) stay principal-wide. Never read from a header.
+    task_id: str = ""
+    task_inherits: Tuple[str, ...] = ()   # tasks whose state an approved handoff carries in
+    # Read-only earlier scope of the same principal (eg_legacy_sid), so moving the
+    # principal's sid never drops protection state recorded under the old one.
+    legacy_session: str = ""
 
     def has_scope(self, scope: str) -> bool:
         return scope in self.scopes
 
     @property
     def scope_id(self) -> str:
-        """Tenant-scoped key for shared state (taint, rate-limit) so tenants never collide."""
+        """Tenant-scoped principal key for shared state (rate limits; taint without a
+        task) so tenants never collide."""
         import json
         return json.dumps([self.tenant_id, self.session_id], separators=(",", ":"), ensure_ascii=True)
+
+    def taint_scope(self, task_isolation: bool) -> str:
+        """The scope string taint decisions use (taint.task_scoped routes it).
+
+        The principal scope (scope_id) unless the token carried a verified task
+        claim and task isolation is on, or a legacy principal scope must also be read."""
+        import json
+        extra = {}
+        if task_isolation and self.task_id:
+            extra = {"task": self.task_id, "inherits": list(self.task_inherits)}
+        if self.legacy_session and self.legacy_session != self.session_id:
+            extra["legacy"] = self.legacy_session
+        if not extra:
+            return self.scope_id
+        return json.dumps([self.tenant_id, self.session_id, extra], separators=(",", ":"),
+                          ensure_ascii=True, sort_keys=True)
 
 
 class JwtVerifier:
@@ -181,8 +206,8 @@ class JwtVerifier:
 
         scopes = _as_list(payload.get("scope") or payload.get("scp") or payload.get("scopes"))
         roles = _as_list(payload.get("roles"))
-        # Taint scope: prefer an explicit session id claim, else the token id,
-        # so taint is per-conversation and never sticks to the identity forever.
+        # Protection scope (EG-13): an explicit session id claim, which the issuer
+        # sets to the principal; else the token id. Never a client-chosen value.
         session_id = payload.get("sid") or payload.get("jti") or f"{sub}:{payload.get('iat','')}"
         tenant_values = [payload[k] for k in ('tenant', 'org', 'tid') if k in payload]
         if any(not isinstance(v, str) or not v.strip() or len(v) > 512 for v in tenant_values):
@@ -202,6 +227,8 @@ class JwtVerifier:
                            for k in ('sid', 'jti'))):
                 raise AuthError('invalid workload identity claims')
         identity, user_assertion = _public_user_claims(payload)
+        task_id, task_inherits = _task_claim(payload)
+        legacy_session = _legacy_session_claim(payload)
         actor = payload.get("eg_actor", "")
         if not isinstance(actor, str) or len(actor) > 256 or (actor and not _IDENTITY_VALUE.fullmatch(actor)):
             raise AuthError("invalid actor claim")
@@ -219,12 +246,49 @@ class JwtVerifier:
             identity=identity,
             user_assertion=user_assertion,
             actor=actor,
+            task_id=task_id,
+            task_inherits=task_inherits,
+            legacy_session=legacy_session,
         )
 
 
 _IDENTITY_KEY = re.compile(r"user|claim:[A-Za-z0-9_:.\-/]{1,64}")
 _IDENTITY_VALUE = re.compile(r"[^\x00-\x1f\x7f]{1,256}")
 _ASSERTION = re.compile(r"[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")
+
+
+_TASK_ID = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+_MAX_TASK_INHERITS = 8
+
+
+def _task_claim(payload):
+    """(task id, inherited task ids) of a verified eg_task claim; malformed refuses the token.
+
+    The claim exists only inside a token whose signature was verified (the hosted
+    portal adds it after checking a gateway-issued task handle). No header or
+    other client-chosen value can set it."""
+    if "eg_task" not in payload:
+        return "", ()
+    task = payload["eg_task"]
+    if not isinstance(task, dict) or "id" not in task or set(task) - {"id", "inherits"}:
+        raise AuthError("invalid task claim")
+    task_id, inherits = task["id"], task.get("inherits", [])
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
+        raise AuthError("invalid task claim")
+    if (not isinstance(inherits, list) or len(inherits) > _MAX_TASK_INHERITS
+            or any(not isinstance(i, str) or not _TASK_ID.fullmatch(i) or i == task_id for i in inherits)
+            or len(set(inherits)) != len(inherits)):
+        raise AuthError("invalid task claim")
+    return task_id, tuple(inherits)
+
+
+def _legacy_session_claim(payload):
+    if "eg_legacy_sid" not in payload:
+        return ""
+    value = payload["eg_legacy_sid"]
+    if not isinstance(value, str) or not _IDENTITY_VALUE.fullmatch(value) or len(value) > 512:
+        raise AuthError("invalid legacy session claim")
+    return value
 
 
 def _public_user_claims(payload):

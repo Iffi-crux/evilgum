@@ -38,7 +38,22 @@ POLICY_FIELDS = frozenset({"enabled", "version", "bindings", "rules", "waf_exemp
 EDITABLE_POLICY_FIELDS = POLICY_FIELDS - {"acceptance_tests"}
 # Advertised by GET /admin/security/action-policy so a portal of another version
 # can refuse an edit this gateway cannot store instead of failing it (mixed versions).
-POLICY_CAPABILITIES = ("containment", "waf_exemptions", "if_match", "strict_fields")
+POLICY_CAPABILITIES = ("containment", "waf_exemptions", "if_match", "strict_fields", "receipt_required")
+
+# EG-17: receipt-required mode for high-impact tools. A binding with
+# "require_receipt": true is dispatched only when provider receipt keys are
+# pinned; without a verified receipt the intent stays ACCEPTED (never COMPLETED)
+# until the deadline, after which the scheduled reconciliation marks it UNKNOWN
+# and raises an alert. Bindings without the key behave as before (no migration).
+DEFAULT_RECEIPT_DEADLINE = 900
+RECEIPT_DEADLINE_RANGE = (60, 7 * 86400)
+
+
+def receipt_requirement(binding: Mapping[str, Any]) -> int | None:
+    """The receipt deadline in seconds for a receipt-required binding, else None. Pure."""
+    if binding.get("require_receipt") is not True:
+        return None
+    return binding.get("receipt_deadline_seconds", DEFAULT_RECEIPT_DEADLINE)
 
 
 def validate_document(document: Any, *, editable: bool = False) -> "ActionPolicyEngine":
@@ -75,6 +90,7 @@ ALLOWED_BINDING_KEYS = frozenset({
     "require_approval", "require_delegation", "require_workflow_approval",
     "sensitive_data", "transaction_policy",
     "ci_scope", "ci_delegation_max_ttl", "engagement_scope",
+    "require_receipt", "receipt_deadline_seconds",
 })
 
 
@@ -216,9 +232,15 @@ class ActionPolicyEngine:
                     if binding.get('resources')!={key:key for key in ENGAGEMENT_FIELDS}:
                         raise ValueError('Engagement resources must bind every target coordinate')
                 except ValueError as exc:raise ActionPolicyError(str(exc)) from exc
-            for flag in ("require_approval", "require_delegation", "require_workflow_approval"):
+            for flag in ("require_approval", "require_delegation", "require_workflow_approval", "require_receipt"):
                 if type(binding.get(flag, False)) is not bool:
                     raise ActionPolicyError(f"{flag} must be a boolean")
+            if "receipt_deadline_seconds" in binding:
+                deadline = binding["receipt_deadline_seconds"]
+                low, high = RECEIPT_DEADLINE_RANGE
+                if binding.get("require_receipt") is not True or type(deadline) is not int or not low <= deadline <= high:
+                    raise ActionPolicyError(f"binding '{tool}': receipt_deadline_seconds needs require_receipt "
+                                            f"and an integer {low}..{high}")
             has_action = isinstance(binding.get("action_path"), str) or isinstance(binding.get("static_action"), str)
             resources = binding.get("resources")
             if not has_action or not isinstance(resources, Mapping) or not resources:
@@ -292,6 +314,20 @@ class ActionPolicyEngine:
             raise ActionPolicyError("tool has no action-policy binding")
         action = str(binding["static_action"]) if "static_action" in binding else _path(arguments, binding["action_path"])
         return action, dict(sorted((name, _path(arguments, path)) for name, path in binding["resources"].items()))
+
+    def may_allow(self, tenant: str, agent: str, tool: str) -> bool:
+        """EG-10: could any call of this tool be allowed for this caller?
+
+        True when the policy is disabled, or the tool is bound and some allow rule
+        names this tenant, agent and tool (its actions and resources depend on the
+        arguments, so they are not judged here). Discovery uses it: a tool no rule
+        could ever grant is not listed, matching what a call would get."""
+        if not self.enabled:
+            return True
+        if not isinstance(self.bindings.get(tool), Mapping):
+            return False
+        return any(r["effect"] == "allow" and fnmatchcase(tenant, r["tenant"]) and fnmatchcase(agent, r["agent"])
+                   and fnmatchcase(tool, r["tool"]) for r in self.rules)
 
     def authorize(self, tenant: str, agent: str, tool: str, arguments: Any,
                   identity: Mapping[str, str] | None = None) -> ActionDecision:

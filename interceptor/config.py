@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
@@ -112,6 +113,9 @@ class PolicyConfig:
     # --- taint ---
     taint_ttl_seconds: int = 3600              # 1h, not the V5 24h
     default_deny_unclassified_sinks: bool = True
+    # EG-13: give a call with a verified task claim (eg_task in the gateway-verified
+    # JWT) its own taint scope. Off: every call uses the principal scope (sid).
+    task_isolation: bool = False
     taint_mode: str = "coarse"                 # "coarse" (call-graph) or "value" (value-level IFC, AG-05 deep)
     taint_min_token_len: int = 6               # shortest source token we fingerprint
     taint_max_tokens: int = 20_000             # minimum fingerprint budget per value; above its budget the session saturates (fail closed)
@@ -156,6 +160,11 @@ class PolicyConfig:
     # --- schema lock ---
     schema_lock_enforce: bool = True
     schema_lock_learn: bool = False            # auto-pin first-seen when True
+    # EG-24: a call to a high-impact tool (any sink capability, or unclassified
+    # under default deny) whose matched upstream observation is older than this
+    # re-observes the upstream listing first; if that refresh is unavailable the
+    # call fails closed. Must be finite, > 0 and <= SCHEMA_PIN_MAX_AGE_LIMIT.
+    schema_pin_max_age_seconds: float = 300.0
 
     # --- macaroons ---
     macaroon_required: bool = False            # if True, missing macaroon is a denial
@@ -181,6 +190,17 @@ class PolicyConfig:
 
     def is_source(self, tool_name: str) -> bool:
         return Capability.SOURCE in self.classify(tool_name)
+
+
+SCHEMA_PIN_MAX_AGE_LIMIT = 86_400.0   # one day: a longer window is not a freshness control
+
+
+def validate_pin_max_age(value: Any) -> float:
+    """EG-24: the maximum observation age of high-impact pins; fail closed on nonsense."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            or not 0 < value <= SCHEMA_PIN_MAX_AGE_LIMIT):
+        raise ValueError(f"schema_pin_max_age_seconds must be > 0 and <= {SCHEMA_PIN_MAX_AGE_LIMIT:g}")
+    return float(value)
 
 
 def _bool_env(name: str, default: bool) -> bool:
@@ -220,6 +240,12 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
     sec = raw.get("security", {}) or {}
     cfg.schema_lock_enforce = _bool_env("SCHEMA_LOCK_ENFORCE", sec.get("enforce_schema_lock", True))
     cfg.schema_lock_learn = _bool_env("SCHEMA_LOCK_LEARN", False)
+    try:
+        cfg.schema_pin_max_age_seconds = float(os.environ.get(
+            "SCHEMA_PIN_MAX_AGE_SECONDS", sec.get("schema_pin_max_age_seconds", cfg.schema_pin_max_age_seconds)))
+    except (TypeError, ValueError):
+        raise ValueError("SCHEMA_PIN_MAX_AGE_SECONDS must be a number of seconds") from None
+    validate_pin_max_age(cfg.schema_pin_max_age_seconds)
 
     # Identity (env is authoritative; secrets never come from the repo).
     cfg.env = os.environ.get("GATEWAY_ENV", "prod")
@@ -246,7 +272,11 @@ def load_policy(config_path: str = "config.yaml") -> PolicyConfig:
     cfg.macaroon_required = _bool_env("MACAROON_REQUIRED", False)
     cfg.taint_ttl_seconds = int(os.environ.get("TAINT_TTL_SECONDS", cfg.taint_ttl_seconds))
     cfg.taint_mode = os.environ.get("TAINT_MODE", cfg.taint_mode)
-    cfg.taint_max_tokens = int(os.environ.get("TAINT_MAX_TOKENS", cfg.taint_max_tokens))
+    task_isolation = os.environ.get("TASK_ISOLATION", "off").strip().lower()
+    if task_isolation not in ("off", "signed"):
+        raise ValueError("TASK_ISOLATION must be 'off' or 'signed'")
+    cfg.task_isolation = task_isolation == "signed"
+    cfg.taint_max_tokens =int(os.environ.get("TAINT_MAX_TOKENS", cfg.taint_max_tokens))
     cfg.taint_fingerprints_per_byte = float(os.environ.get("TAINT_FINGERPRINTS_PER_BYTE", cfg.taint_fingerprints_per_byte))
     cfg.taint_max_fingerprints = int(os.environ.get("TAINT_MAX_FINGERPRINTS", cfg.taint_max_fingerprints))
     cfg.taint_max_join_tokens = int(os.environ.get("TAINT_MAX_JOIN_TOKENS", cfg.taint_max_join_tokens))

@@ -101,9 +101,58 @@ session's taint. It never taints the session itself.
   flow rule do not depend on it.
 - Allowlists only cover the tools and arguments that are listed. An
   unlisted outbound tool is still governed by taint and RBAC, not by this.
-- The private-data rule is per session. Data carried across sessions, for
-  example written somewhere and read back later, is out of scope.
+- The private-data rule, like taint, applies within one protection scope (see
+  Boundaries below). Data carried between scopes outside EvilGum, for example
+  written somewhere and read back later, is outside the guarantee.
 - Hosted workspaces configure this in the portal (Containment and Canary
   secrets cards). New hosted workspaces start with output marking on. The
   portal makes canaries itself and shows each value once; `trusted_output_tools`
   is kept on save but has no portal control.
+
+## Boundaries: principal, credential, task and conversation (EG-13)
+
+Taint, the private-data flag and saturation markers are kept per *protection
+scope*. Four lifetimes are separate, and only the first two come from values
+EvilGum can verify:
+
+| Lifetime | What it is | How EvilGum knows it | What is keyed to it |
+|---|---|---|---|
+| **Principal** | Who acts: the gateway token's `tenant` + `sid`. The hosted portal sets `sid` to the workspace member (keys and app sign-ins of one member share it) or to the invisible-gateway end user. | Signed token claims | Taint, private-data flag, saturation (unless a verified task applies); session rate limit; session revocation and grants (`session_id`) |
+| **Credential** | One key or app sign-in. Lives until it expires, is revoked, or its member leaves. | The bearer token the portal checks | Agent rate limit, agent stop, the agent's tool role |
+| **Task** | A unit of work started by an orchestrator. Exists only as a gateway-issued task handle, checked by the portal and carried to the gateway as the signed `eg_task` claim. | Signed `eg_task` claim, only when `TASK_ISOLATION=signed` | Its own taint scope (below). Nothing else |
+| **Conversation** | A chat thread or MCP connection in the client (`Mcp-Session-Id`, a new chat, a reconnect). | Not verifiable | Nothing |
+
+Rules:
+
+- Quotas, rate limits, revocation and emergency stops stay principal-wide (or
+  wider). A task never gets its own quota and is never exempt from a revocation.
+- No client-chosen value selects or resets a scope: not `Mcp-Session-Id`, not a
+  new conversation, not workflow or task headers, not a reconnect. Parallel
+  conversations on one principal share one scope.
+- Credential rotation, renewal, OAuth refresh, re-authorization and reconnect keep
+  the principal scope. When the portal moves a principal to a new `sid`, it sends
+  the earlier one as `eg_legacy_sid`, which is read (never written) until the
+  operator ends the transition.
+- Task scopes: a task's calls write to the task and to the principal's
+  all-tasks view; they read the task, the principal's calls outside tasks and
+  any task named by an approved handoff. A principal-level call reads everything.
+  So a new task starts from the principal's history, and only sibling tasks are
+  kept apart. A handoff is approved by a workspace member in the portal and
+  carries the source task's state into the target task.
+- A failed or completed task's handle is refused afterwards; its state stays
+  with the principal until it expires. A retry is a new task and does not see
+  the failed task's state unless a handoff names it.
+- A malformed `eg_task` or `eg_legacy_sid` claim refuses the token. With
+  `TASK_ISOLATION=off` (the default) a task claim changes no scope.
+
+Outside the guarantee:
+
+- Private data carried between separate sessions or principals by the client
+  itself: client memory, files, chat history, copy and paste, or another tool
+  that is not routed through EvilGum. EvilGum sees only calls that reach it.
+- Data moved between sibling tasks by the orchestrator without an approved
+  handoff. Task isolation assumes the orchestrator attaches each task handle
+  from its own code; a client that lets the model choose the handle gets no
+  isolation between those tasks (it still keeps the principal's history).
+- Keys issued before creators were recorded keep a per-key scope.
+- Everything listed under the limits of value tracking (taint.py) and above.

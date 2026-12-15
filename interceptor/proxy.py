@@ -34,6 +34,7 @@ from interceptor.auth import JwtVerifier, Principal, AuthError, require_admin
 from interceptor.taint import TaintEngine, TaintLevel
 from interceptor.containment import private_scope
 from interceptor import audit_schema
+from interceptor import emergency_stop, grants
 from interceptor.rbac import RbacEngine
 from interceptor.rate_limiter import RedisTokenBucketRateLimiter
 from interceptor.schema_lock import SchemaLock
@@ -280,6 +281,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
     validate_oauth_config(cfg)
     if deps.upstream_sessions is not None and cfg.mcp_upstream_protocol_version != '2025-11-25':
         raise ValueError('Experimental upstream sessions require MCP 2025-11-25')
+    from interceptor.config import validate_pin_max_age
+    PIN_MAX_AGE = validate_pin_max_age(getattr(cfg, "schema_pin_max_age_seconds", 300.0))  # EG-24
     if cfg.enforcement_mode not in {"enforce", "shadow", "off"}:
         raise ValueError("Unknown gateway enforcement mode")
     if deps.mode_policy is not None:
@@ -334,9 +337,10 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             except Exception:
                 pass
 
-    async def arecord(outcome: str, principal, tool, code, detail: str = "") -> None:
+    async def arecord(outcome: str, principal, tool, code, detail: str = "", reason_code: Optional[str] = None) -> None:
         """record() for the event loop: the durable fsync runs on a worker thread
-        (group commit) instead of blocking every other request while it waits."""
+        (group commit) instead of blocking every other request while it waits.
+        ``reason_code`` (a TERMINAL_REASON_CODES value) types a terminal denial."""
         eff = ("would_" + outcome) if (SHADOW and outcome.startswith("deny")) else outcome
         if deps.audit is not None:
             try:
@@ -345,6 +349,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                                    "agent": getattr(principal, "agent_id", None),
                                    "session": getattr(principal, "session_id", None),
                                    "tool": tool, "code": code, "detail": detail,
+                                   **({"reason_code": audit_schema.terminal_reason(reason_code)} if reason_code else {}),
                                    **({"actor": principal.actor} if getattr(principal, "actor", "") else {})})
             except Exception:
                 logger.error("audit append failed")
@@ -611,12 +616,6 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if d is not None:
                 return d
             allowed = {"*"}
-        if not allowed:
-            # Approved resources/prompts are a workspace grant; an identity with
-            # no active role holds no grant at all.
-            d = deny(E_RBAC, "Unauthorized resource or prompt access.")
-            if d is not None:
-                return d
         waf_err = await _waf_ingress(deps.waf, {"uri": target} if reading else (params.get("arguments") or {}))
         if waf_err:
             d = deny(E_WAF, waf_err)
@@ -626,6 +625,14 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                    else deps.schema_lock.check_prompt_get(target, params.get("arguments")))
         if not verdict.ok:
             return deny(E_SCHEMA, verdict.reason)
+        # EG-10: an approved resource, template or prompt still needs its own grant;
+        # the listings use the same decision (grants.listing_allowed), so discovery
+        # matches use. Unapproved targets were refused just above.
+        via = "template" if reading and verdict.reason == "template" else "exact"
+        if not grants.read_allowed(allowed, deps.schema_lock, method, target, via):
+            d = deny(E_RBAC, "Unauthorized resource or prompt access.")
+            if d is not None:
+                return d
         detail = target_detail()
         if reading and verdict.reason == "template":
             detail += " (template)"
@@ -637,21 +644,29 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
     # trusting a persisted "verified" flag (the upstream may have changed while
     # the gateway was down), the first call re-observes the upstream listing.
     # Single-flight with a cooldown, so callers cannot drive upstream load.
+    # EG-24: a high-impact tool whose observation is older than PIN_MAX_AGE is
+    # re-observed the same way before the call; the caller fails closed when
+    # this returns anything but "observed" and the pin is still stale.
     reverify_state = {"lock": None, "last": float("-inf")}
     REVERIFY_COOLDOWN_SECONDS = 5.0
 
-    async def reverify_pins(principal: Principal, tool_name: str, transport: tuple) -> None:
+    def pin_stale(tool_name: str) -> bool:
+        stale = getattr(deps.schema_lock, "observation_stale", None)
+        return bool(getattr(deps.schema_lock, "enforce", True) and callable(stale) and stale(tool_name, PIN_MAX_AGE))
+
+    async def reverify_pins(principal: Principal, tool_name: str, transport: tuple,
+                            high_impact: bool = False) -> str:
         standard_mcp = transport[0]
         if deps.upstream_sessions is not None or deps.http_client is None:
-            return  # session-bound upstreams are observed only through tools/list
+            return "unavailable"  # session-bound upstreams are observed only through tools/list
         if reverify_state["lock"] is None:
             reverify_state["lock"] = asyncio.Lock()
         async with reverify_state["lock"]:
-            if not deps.schema_lock.needs_observation(tool_name):
-                return  # a concurrent request already re-observed it
+            if not deps.schema_lock.needs_observation(tool_name) and not (high_impact and pin_stale(tool_name)):
+                return "observed"  # a concurrent request already re-observed it
             now = time.monotonic()
             if now - reverify_state["last"] < REVERIFY_COOLDOWN_SECONDS:
-                return
+                return "unavailable"
             reverify_state["last"] = now
             message = {"jsonrpc": "2.0", "id": "evilgum-pin-reverify", "method": "tools/list", "params": {}}
             try:
@@ -670,13 +685,14 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             except Exception as exc:
                 logger.warning("schema pin re-observation failed: %s", exc.__class__.__name__)
                 await arecord("schema_reverify_failed", principal, tool_name, E_SCHEMA, exc.__class__.__name__)
-                return
+                return "unavailable"
             for tool in tools:
                 if isinstance(tool, dict) and tool.get("name") in deps.schema_lock.locks:
                     verdict = deps.schema_lock.check(tool)
                     if not verdict.ok and not getattr(verdict, "hidden", False):
                         dispatch_alert("SchemaDriftRugPull", verdict.reason)
             await arecord("schema_reverify", principal, tool_name, 0, "approved pins re-observed upstream")
+            return "observed"
 
     def macaroon_denial(principal: Principal, el: Dict[str, Any], macaroon_token: Optional[str],
                         tool_name: Optional[str], arguments: Any) -> Optional[Dict[str, Any]]:
@@ -744,7 +760,8 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
 
         # RBAC — fail CLOSED if the role store is unreachable (AG-CHAOS).
         try:
-            authed = await deps.rbac.is_authorized(principal.agent_id, tool_name, tenant_id=principal.tenant_id)
+            authed = (not grants.reserved(tool_name)   # EG-10: a read grant never names a tool
+                      and await deps.rbac.is_authorized(principal.agent_id, tool_name, tenant_id=principal.tenant_id))
         except Exception as exc:
             logger.error("RBAC store down, failing closed: %s", exc)
             await arecord("deny_rbac", principal, tool_name, E_RBAC, "store unavailable")
@@ -782,12 +799,22 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 await arecord("allow_action", principal, tool_name, 0, audit_schema.decision_detail(
                     deps.action_policy, tool_name, decision, principal.tenant_id, deps.audit))
         needs_observation = getattr(deps.schema_lock, "needs_observation", None)
-        if transport is not None and callable(needs_observation) and needs_observation(tool_name):
-            await reverify_pins(principal, tool_name, transport)
+        # EG-24: high impact = any sink capability, or unclassified under default deny.
+        high_impact = cfg.is_sink(tool_name)
+        refresh = None
+        if transport is not None and ((callable(needs_observation) and needs_observation(tool_name))
+                                      or (high_impact and pin_stale(tool_name))):
+            refresh = await reverify_pins(principal, tool_name, transport, high_impact)
         verdict = deps.schema_lock.check_call(tool_name)
         if not verdict.ok:
             await arecord("deny_schema", principal, tool_name, E_SCHEMA, verdict.reason)
             return blocks(fault(req_id, E_SCHEMA, verdict.reason))
+        if high_impact and pin_stale(tool_name):
+            reason = "schema_pin_stale" if refresh == "observed" else "schema_refresh_unavailable"
+            message = (f"tool '{tool_name}' requires an upstream observation newer than "
+                       f"{PIN_MAX_AGE:g} seconds; refresh {'did not list it' if refresh == 'observed' else 'unavailable'}")
+            await arecord("deny_schema", principal, tool_name, E_SCHEMA, reason, reason_code=reason)
+            return blocks(fault(req_id, E_SCHEMA, message))
         verdict = deps.schema_lock.check_arguments(tool_name, arguments)
         if not verdict.ok:
             await arecord("deny_arguments", principal, tool_name, E_SCHEMA, verdict.reason)
@@ -807,7 +834,55 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             response = await _handle_rpc(request, principal)
         finally:
             _REQUEST_AUDIT.reset(token)
+            # EG-07: a dispatched covered call is no longer in flight.
+            emergency_stop.in_flight(deps).end(getattr(request.state, "stop_in_flight", None))
         return await _settle_request(state, response, principal)
+
+    def stop_decision(principal: Principal, elements) -> Optional[tuple]:
+        """EG-07: the one emergency-stop decision, synchronous (no await) so it can sit
+        immediately before dispatch. None: not stopped. Else (kind, tool) where kind
+        is the stop's kind or "unavailable" (the stop store could not be read)."""
+        if not emergency_stop.configured(deps):
+            return None
+        tools = [_params(el).get("name") for el in elements
+                 if isinstance(el, dict) and el.get("method") == "tools/call"]
+        try:
+            kind = emergency_stop.active_stop(deps, principal, tools)
+            if kind is None:
+                return None
+            tool = None
+            if kind == "tool":
+                stopped = emergency_stop.stopped_tools(deps, principal, tools)
+                tool = next((t for t in tools if t in stopped), None)
+            return kind, tool
+        except emergency_stop.StopUnavailable:
+            logger.error("emergency stop store unavailable, failing closed")
+            return "unavailable", None
+
+    async def refuse_for_stop(principal: Principal, elements, decision) -> Response:
+        """The refusal of a stopped request, with its one terminal audit record (EG-16).
+        A stop is containment, not policy: it refuses in enforce, shadow and off alike."""
+        kind, tool = decision
+        single = elements[0] if len(elements) == 1 and isinstance(elements[0], dict) else {}
+        if kind == "unavailable":
+            return _refused("refused", emergency_stop.UNAVAILABLE, JSONResponse(fault(single.get("id"), E_UPSTREAM,
+                "Emergency stop status unavailable; request not forwarded."), status_code=503))
+        if deps.audit is not None:
+            try:
+                await _audit_durable(deps.audit, {"outcome": "deny_emergency_stop", "tenant": principal.tenant_id,
+                    "agent": principal.agent_id, "session": principal.session_id, "tool": tool, "code": E_ACTION,
+                    "stop": kind, "reason_code": emergency_stop.REASON,
+                    "methods": [el.get("method") for el in elements if isinstance(el, dict)][:100]})
+            except Exception:
+                logger.error("emergency stop audit record failed")   # settle records the refusal instead
+                _refused("deny", emergency_stop.REASON, None)
+        if deps.metrics is not None:
+            try:
+                deps.metrics.decision("deny_emergency_stop")
+            except Exception:
+                pass
+        return JSONResponse(fault(single.get("id"), E_ACTION,
+            "ANTI_GRAVITY_INTERCEPT: Emergency stop active for this workspace, agent or tool; request not forwarded."))
 
     async def _settle_request(state, response, principal):
         """Exactly one terminal record per audited request (EG-16). A request
@@ -880,7 +955,12 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         standard_mcp = request.url.path == "/mcp"
         if standard_mcp:
             validate_headers(request, cfg)
-        session_id = principal.scope_id      # tenant-scoped: taint + rate-limit never collide across tenants
+        # Tenant-scoped, so taint and rate limits never collide across tenants. EG-13:
+        # rate limits use the principal scope; taint uses the principal scope or, for a
+        # verified task claim with task isolation on, the task scope (taint.task_scoped).
+        from interceptor.taint import task_scoped, taint_scope_of
+        session_id = taint_scope_of(principal, cfg)
+        taint = task_scoped(deps.taint, cfg)
         if deps.metrics is not None:
             deps.metrics.request()
 
@@ -890,7 +970,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         # In OFF (incident passthrough) the limiter is skipped entirely.
         if not OFF:
             try:
-                rl_ok = await deps.rate_limiter.consume(session_id, agent=principal.agent_id)
+                rl_ok = await deps.rate_limiter.consume(principal.scope_id, agent=principal.agent_id)
             except Exception as exc:
                 logger.error("rate-limit backend down, failing closed: %s", exc)
                 d = blocks(fault(None, E_RATE, "ANTI_GRAVITY_INTERCEPT: Limiter unavailable — denied (fail-closed)."))
@@ -923,6 +1003,12 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
             if deps.upstream_sessions is not None and protocol_version != '2025-11-25':
                 return JSONResponse(fault(parsed.get('id'), E_INVALID,
                     'Experimental upstream sessions require MCP 2025-11-25.'), status_code=400)
+
+        # EG-07: the emergency stop is decided before any other work, so a stopped
+        # caller causes no inspection, pin re-observation or upstream traffic.
+        stop = stop_decision(principal, parsed if isinstance(parsed, list) else [parsed])
+        if stop is not None:
+            return await refuse_for_stop(principal, parsed if isinstance(parsed, list) else [parsed], stop)
 
         if standard_mcp and parsed.get("method") == "server/discover":
             from interceptor.mcp_transport import discovery_response
@@ -1068,7 +1154,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
         contained = None
         if (tool_calls or source_reads) and not OFF:
             try:
-                lock_cm = deps.taint.get_lock(session_id)
+                lock_cm = taint.get_lock(session_id)
                 exception_uses = []
                 async with lock_cm:
                     denied_el = None
@@ -1076,7 +1162,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         if el.get("method") in SOURCE_READ_METHODS:
                             # Resource contents and prompt messages are upstream
                             # data: the session is tainted before dispatch.
-                            await deps.taint.mark_tainted(session_id)
+                            await taint.mark_tainted(session_id)
                             continue
                         if el.get("method") != "tools/call":
                             continue
@@ -1090,7 +1176,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                             uses = []
                             extra = {"parameter_schemas": lock.parameter_schemas(name), "exception_uses": uses}
                             exception_uses.append((name, uses))
-                        permitted = await deps.taint.evaluate_tool_call(session_id, name, params.get("arguments"), declared, **extra)
+                        permitted = await taint.evaluate_tool_call(session_id, name, params.get("arguments"), declared, **extra)
                         if not permitted:
                             denied_el = el
                             break
@@ -1098,13 +1184,13 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                             # Model-free containment: destinations, canaries, private-data flow.
                             scope = private_scope(session_id)
                             private = bool(containment.private_sources) and \
-                                await deps.taint.get_level(scope) == TaintLevel.TAINTED
+                                await taint.get_level(scope) == TaintLevel.TAINTED
                             verdict = containment.check_call(name, params.get("arguments"), private_read=private)
                             if verdict is not None:
                                 contained = (el, verdict)
                                 break
                             if containment.is_private_source(name):
-                                await deps.taint.mark_tainted(scope)
+                                await taint.mark_tainted(scope)
             except Exception as exc:
                 logger.error("taint backend down, failing closed: %s", exc)
                 return JSONResponse(fault(None, E_TAINT, "ANTI_GRAVITY_INTERCEPT: IFC engine unavailable — denied (fail-closed)."), status_code=503)
@@ -1227,6 +1313,22 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                 request.state.inventory_dispatched = True
             except Exception:
                 return _refused('refused', 'inventory_unavailable', JSONResponse(fault(None, E_UPSTREAM, 'Inventory unavailable; request not forwarded.'), status_code=503))
+        # EG-07: decided again with no await before the upstream call starts: a stop
+        # recorded while this request was being checked is honoured. A call that passes
+        # here is in flight; the stop acknowledgement counts it.
+        stop = stop_decision(principal, elements)
+        if stop is not None:
+            request.state.inventory_dispatched = False
+            if runtime_intent is not None:
+                try:
+                    import uuid
+                    await asyncio.to_thread(deps.runtime_security.outcomes.apply,
+                                            str(uuid.uuid4()), runtime_intent, "REJECTED")
+                except Exception:
+                    logger.error("Runtime outcome storage failed for an emergency stop refusal")
+            return await refuse_for_stop(principal, elements, stop)
+        if emergency_stop.configured(deps):
+            request.state.stop_in_flight = emergency_stop.in_flight(deps).begin(principal.tenant_id)
         if _REQUEST_AUDIT.get() is not None:
             _REQUEST_AUDIT.get().dispatched = True   # outcome unknown from here on (EG-16)
         try:
@@ -1240,7 +1342,9 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                         receipt_out=provider_receipts if runtime_intent is not None else None,
                         approved=_approved_features(deps), param_headers=_call_parameter_headers(deps, parsed))
                 else:
-                    from interceptor.upstream_sessions import SessionCleanupPending, close_upstream_session
+                    # Experimental (EG-25): MCP_UPSTREAM_STATEFUL_EXPERIMENTAL=true only.
+                    from interceptor.upstream_sessions import (
+                        SessionCleanupPending, SessionClosedAfterFailure, SessionUnavailable, close_upstream_session)
                     async def close_upstream(sid):
                         await close_upstream_session(deps.http_client, cfg, sid)
                     async def send_upstream(sid, creating):
@@ -1254,16 +1358,41 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                             if creating and (not isinstance(response, dict) or 'result' not in response):
                                 raise ValueError('Upstream initialization failed')
                             return response, observed[0] if observed else None
-                        except BaseException:
+                        except BaseException as failure:
                             if creating and observed:
                                 try:
                                     await asyncio.shield(close_upstream(observed[0]))
                                 except BaseException:
                                     raise SessionCleanupPending(observed[0]) from None
+                                if isinstance(failure, Exception):
+                                    # Created, then confirmed closed: known state, not ambiguous.
+                                    raise SessionClosedAfterFailure() from None
                             raise
-                    rpc_resp = await deps.upstream_sessions.request(
-                        (principal.tenant_id, principal.agent_id, principal.session_id),
-                        initialize=parsed.get('method') == 'initialize', send=send_upstream, close=close_upstream)
+                    initializing = parsed.get('method') == 'initialize'
+                    try:
+                        rpc_resp = await deps.upstream_sessions.request(
+                            (principal.tenant_id, principal.agent_id, principal.session_id),
+                            initialize=initializing, send=send_upstream, close=close_upstream)
+                    except SessionUnavailable as unavailable:
+                        if runtime_intent is not None:
+                            raise   # the generic path records the runtime outcome first
+                        final, reason, text = {
+                            'closed': ('error', 'upstream_session_closed',
+                                       'Upstream initialization failed and its session was closed; initialize again.'),
+                            'not_created': ('error', 'upstream_session_not_created', 'Upstream did not create a session.'),
+                            'cleanup_pending': ('error', 'upstream_session_cleanup_pending',
+                                                'Upstream initialization failed; session cleanup is pending.'),
+                            'expired': ('error', 'upstream_session_expired', 'Upstream session expired; initialize again.'),
+                            'ambiguous': ('refused', 'upstream_session_ambiguous',
+                                          'Upstream initialization outcome is unknown; operator review required.'),
+                        }.get(unavailable.outcome, ('refused', 'upstream_session_unavailable',
+                                                    'Upstream session unavailable; initialize a new session.'))
+                        return _refused(final, reason, JSONResponse(fault(parsed.get('id'), E_UPSTREAM, text),
+                                                                    status_code=502))
+                    except Exception:
+                        if initializing:   # unknown creation outcome: journalled, never replayed
+                            _refused('error', 'upstream_session_ambiguous', None)
+                        raise
                 if rpc_resp is None:
                     return Response(status_code=202)
             else:
@@ -1348,7 +1477,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                     if cfg.is_source(name):
                         r = by_id.get(el.get("id"))
                         if r and isinstance(r, dict) and "result" in r:
-                            await deps.taint.capture_source_output(session_id, r["result"],
+                            await taint.capture_source_output(session_id, r["result"],
                                                                    _params(el).get("arguments"), source_tool=name)
                 for el in source_reads:
                     r = by_id.get(el.get("id"))
@@ -1357,7 +1486,7 @@ def create_app(cfg: PolicyConfig, deps: Deps, lifespan=None) -> FastAPI:
                                   else _params(el).get("arguments"))
                         # Recorded under the method name: tool names cannot contain "/",
                         # so no tool flow exception can ever excuse resource/prompt data.
-                        await deps.taint.capture_source_output(session_id, r["result"], echoed,
+                        await taint.capture_source_output(session_id, r["result"], echoed,
                                                                source_tool=el["method"])
 
             out = []
@@ -1536,7 +1665,9 @@ async def _filter_listing(rpc_resp, principal, deps, dispatch_alert, method):
         filtered.append(item)
     if denial is not None:
         return denial
-    result[key] = filtered if allowed and deps.workloads is None and deps.output_provenance is None else []
+    # EG-10: the same per-item grant decision as the read or retrieval itself.
+    result[key] = ([item for item in filtered if grants.listing_allowed(allowed, method, item)]
+                   if deps.workloads is None and deps.output_provenance is None else [])
     if "cacheScope" in result:
         # The filtered listing is specific to this principal's approvals.
         result.update(cacheScope="private", ttlMs=0)
@@ -1602,6 +1733,15 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
         except Exception as exc:
             raise AuthorizationUnavailable("RBAC store unavailable during tools/list") from exc
         workload_tools = deps.workloads.tools(principal) if deps.workloads is not None else None
+        # EG-07: a tool under an emergency stop is hidden; an unreadable stop store withholds the list.
+        try:
+            stopped = (emergency_stop.stopped_tools(deps, principal, [t.get("name") for t in result["tools"]
+                                                                     if isinstance(t, dict)])
+                       if emergency_stop.configured(deps) else set())
+        except emergency_stop.StopUnavailable as exc:
+            raise AuthorizationUnavailable("emergency stop store unavailable during tools/list") from exc
+        # EG-10: a tool no allow rule could ever grant this caller is not discoverable either.
+        may_allow = getattr(deps.action_policy, "may_allow", None) if getattr(deps.action_policy, "enabled", False) else None
         filtered = []
         denial = None
         for tool in result["tools"]:
@@ -1612,7 +1752,9 @@ async def self_post_process(rpc_resp: Dict[str, Any], principal: Principal, deps
             # Tools outside this principal's approval are hidden, never pinned and
             # never callable (check_call still requires a pin), so an upstream that
             # offers more tools than were approved must not break the listing.
-            if not (("*" in allowed or name in allowed) and (workload_tools is None or name in workload_tools)):
+            if not (grants.tool_allowed(allowed, name) and (workload_tools is None or name in workload_tools)):
+                continue
+            if name in stopped or (may_allow is not None and not may_allow(principal.tenant_id, principal.agent_id, name)):
                 continue
             verdict = deps.schema_lock.check(tool)
             if not verdict.ok and getattr(verdict, "hidden", False):

@@ -233,6 +233,11 @@ def build_production_app(*, verifier_factory=JwtVerifier):
             receipt_verifier=receipt_verifier, call_graph=call_graph,
             workflow_approval_guard=protections.workflow if protections is not None else None,
             observability_guard=observability_guard)
+        # EG-17: completion of a receipt-required tool must be provable; refuse to start otherwise.
+        from interceptor.action_policy import receipt_requirement
+        if receipt_verifier is None and any(receipt_requirement(binding) is not None
+                                            for binding in action_policy.bindings.values()):
+            raise RuntimeError("Receipt-required tools need PROVIDER_RECEIPT_KEYS_FILE")
     webhook_url = os.environ.get("WEBHOOK_URL")
     _alert_client = httpx.AsyncClient(verify=True, timeout=httpx.Timeout(5.0))
 
@@ -340,6 +345,7 @@ def build_production_app(*, verifier_factory=JwtVerifier):
     async def lifespan(app):
         worker_lock.acquire()
         session_reaper = None
+        outcome_task = None
         try:
             # Blocking durable writes (intent ledger, call graph, inventory) run on
             # worker threads and share commits; asyncio's default pool scales with
@@ -379,14 +385,32 @@ def build_production_app(*, verifier_factory=JwtVerifier):
                 deps.audit_governance.audit = deps.audit
             deps.schema_lock.bind_state(state)
             await init_db()
+            # EG-10: once per data volume, roles that could read every approved resource
+            # and prompt before explicit read grants keep exactly that reach (recorded).
+            from interceptor.admin import migrate_read_grants
+            await migrate_read_grants(deps.schema_lock, data_dir / "read-grants-migration.json", deps.audit)
             deps.waf.analyzer.find("Startup health check")
             await r_rate.ping()
             deps.audit.append({"outcome": "startup", "policy": "durable-coarse",
                                **({"flow_exceptions": [rule.as_dict() for rule in cfg.flow_exceptions]}
                                   if cfg.flow_exceptions else {})})
             (data_dir / "initialized.json").write_text('{"initialized":true}')
+            if deps.runtime_security is not None:
+                # EG-17: scheduled reconciliation of overdue provider outcomes (audit, alert
+                # hook, metrics). It never contacts the provider and never replays an action.
+                from interceptor.outcome_reconciler import OutcomeReconciler, run_forever, settings as outcome_settings
+                schedule = outcome_settings(os.environ)
+                outcome_task = asyncio.create_task(run_forever(
+                    OutcomeReconciler(deps.runtime_security, audit=deps.audit, stale_after=schedule["stale_after"]),
+                    schedule["interval"], deps.alert_hook, deps.metrics))
             yield
         finally:
+            if outcome_task is not None:
+                outcome_task.cancel()
+                try:
+                    await outcome_task
+                except asyncio.CancelledError:
+                    pass
             if session_reaper is not None:
                 session_reaper.cancel()
                 try:

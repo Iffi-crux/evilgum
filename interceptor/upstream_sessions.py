@@ -1,7 +1,26 @@
 """Bounded, per-identity upstream session lifecycle for a single gateway worker.
 
+EXPERIMENTAL (EG-25): used only behind MCP_UPSTREAM_STATEFUL_EXPERIMENTAL=true.
+It stays experimental until restart and interoperability tests against real
+stateful upstreams pass; see docs/EG-24-25-PINS-AND-SESSIONS.md.
+
 This module does not route requests itself. Callers must authenticate and
 authorize every request before using it, and must never expose upstream IDs.
+
+Every initialization ends in exactly one distinguishable state:
+  * created            -> journal 'active'; requests may use the session;
+  * not created        -> the upstream answered and established nothing
+                          (``SessionNotCreated``, or a success without an id);
+                          the journal is cleared and a new initialize may run;
+  * created and closed -> creation failed after the upstream issued an id and
+                          the close was confirmed (``SessionClosedAfterFailure``);
+                          the journal is cleared and a new initialize may run;
+  * cleanup pending    -> created, close unconfirmed (``SessionCleanupPending``);
+                          journal 'orphaned'; the orphan is closed (confirmed)
+                          before any replacement is created;
+  * ambiguous          -> any other failure: the outcome is unknown. The
+                          'creating' record stays (in memory too) and the
+                          initialization is never replayed; operator review.
 """
 from __future__ import annotations
 
@@ -16,7 +35,22 @@ from dataclasses import dataclass, field
 
 
 class SessionUnavailable(RuntimeError):
-    """The caller needs a fresh initialize or operator intervention."""
+    """The caller needs a fresh initialize or operator intervention.
+
+    ``outcome`` names why: 'ambiguous', 'closed', 'not_created',
+    'cleanup_pending', 'expired', 'capacity' or 'initialize_required'."""
+    def __init__(self, message, outcome='initialize_required'):
+        super().__init__(message)
+        self.outcome = outcome
+
+
+class SessionNotCreated(RuntimeError):
+    """Raised by ``send``: the upstream answered initialize and created no session."""
+
+
+class SessionClosedAfterFailure(RuntimeError):
+    """Raised by ``send``: initialization failed after the upstream issued a
+    session, and that session's closure was confirmed."""
 
 
 class UpstreamSessionExpired(RuntimeError):
@@ -101,7 +135,7 @@ class UpstreamSessions:
         if store is not None:
             records = store.records()
             if len(records) > max_sessions:
-                raise SessionUnavailable('Persisted upstream sessions exceed capacity')
+                raise SessionUnavailable('Persisted upstream sessions exceed capacity', 'capacity')
             for key, record in records.items():
                 sid = record['session']
                 if sid is not None:
@@ -117,7 +151,7 @@ class UpstreamSessions:
             entry = self._entries.get(key)
             if entry is None:
                 if len(self._entries) >= self.max_sessions:
-                    raise SessionUnavailable('Upstream session capacity reached')
+                    raise SessionUnavailable('Upstream session capacity reached', 'capacity')
                 entry = self._entries[key] = _Entry()
             entry.users += 1
             return key, entry
@@ -135,56 +169,92 @@ class UpstreamSessions:
             raise ValueError('Invalid upstream session identifier')
         return value
 
+    def status(self):
+        """Counts of retained sessions by state, without identities or IDs:
+        'active' (created), 'ambiguous' (creation outcome unknown; operator
+        review) and 'orphaned' (created, close not yet confirmed)."""
+        counts = {'active': 0, 'ambiguous': 0, 'orphaned': 0}
+        for entry in self._entries.values():
+            if entry.journal_state == 'creating' and entry.session is None:
+                counts['ambiguous'] += 1
+            elif entry.journal_state == 'orphaned' or (entry.session and not entry.ready):
+                counts['orphaned'] += 1
+            elif entry.session:
+                counts['active'] += 1
+        return counts
+
+    def _forget(self, key, entry):
+        """Clear a record whose upstream state is known: closed or never created."""
+        if self.store and entry.journal_state:
+            self.store.clear_key(key, expected_state=entry.journal_state)
+        entry.session = None
+        entry.deadline = 0
+        entry.ready = False
+        entry.journal_state = None
+
     async def request(self, scope, *, initialize, send, close):
         """Run one authorized request under its identity's session lock.
 
         `send(session_id, creating)` returns (validated_response, new_session_id).
+        While creating it raises SessionNotCreated or SessionClosedAfterFailure
+        when the upstream outcome is known, SessionCleanupPending when a created
+        session could not be closed; anything else leaves the creation ambiguous.
         `close(session_id)` must confirm the old session is closed or absent.
         """
         key, entry = await self._reserve(scope)
         try:
             async with entry.lock:
                 if entry.journal_state == 'creating' and entry.session is None:
-                    raise SessionUnavailable('Unknown upstream initialization outcome requires review')
+                    raise SessionUnavailable('Unknown upstream initialization outcome requires review', 'ambiguous')
                 if entry.session and (initialize or self.clock() >= entry.deadline):
-                    await close(entry.session)
-                    if self.store:
-                        self.store.clear_key(key, expected_state=entry.journal_state)
-                    entry.session = None
-                    entry.deadline = 0
-                    entry.ready = False
-                    entry.journal_state = None
+                    await close(entry.session)    # confirmed, or raises and nothing changes
+                    self._forget(key, entry)
                 if not initialize and (not entry.session or not entry.ready):
                     raise SessionUnavailable('Initialize a new upstream session')
-                if initialize and self.store:
-                    self.store.begin(scope)
+                if initialize:
+                    # Intent before initialization, in memory as well as in the
+                    # journal: an unknown outcome is never replayed.
+                    if self.store:
+                        self.store.begin(scope)
                     entry.journal_state = 'creating'
                 try:
                     response, new_session = await send(entry.session, initialize)
                 except SessionCleanupPending as pending:
+                    if not initialize:
+                        raise
                     entry.session = self._validate_id(pending.session)
                     entry.deadline = 0
                     entry.ready = False
                     if self.store:
                         self.store.activate(scope, entry.session, max(self.clock(), 1), orphaned=True)
-                        entry.journal_state = 'orphaned'
-                    raise SessionUnavailable('Upstream session requires cleanup') from None
+                    entry.journal_state = 'orphaned'
+                    raise SessionUnavailable('Upstream session requires cleanup', 'cleanup_pending') from None
+                except SessionClosedAfterFailure:
+                    if not initialize:
+                        raise
+                    self._forget(key, entry)
+                    raise SessionUnavailable('Upstream initialization failed; its session was closed', 'closed') from None
+                except SessionNotCreated:
+                    if not initialize:
+                        raise
+                    self._forget(key, entry)
+                    raise SessionUnavailable('Upstream did not create a session', 'not_created') from None
                 except UpstreamSessionExpired:
-                    if self.store and entry.journal_state:
-                        if initialize:
-                            raise SessionUnavailable('Unknown upstream initialization outcome requires review') from None
-                        self.store.clear_key(key, expected_state=entry.journal_state)
-                    entry.session = None
-                    entry.deadline = 0
-                    entry.ready = False
-                    entry.journal_state = None
-                    raise SessionUnavailable('Upstream session expired; initialize again') from None
+                    if initialize:
+                        raise SessionUnavailable('Unknown upstream initialization outcome requires review',
+                                                 'ambiguous') from None
+                    self._forget(key, entry)
+                    raise SessionUnavailable('Upstream session expired; initialize again', 'expired') from None
                 if initialize:
+                    if new_session is None:
+                        # A complete answer without a session: nothing to close or reuse.
+                        self._forget(key, entry)
+                        raise SessionUnavailable('Upstream did not create a session', 'not_created')
                     entry.session = self._validate_id(new_session)
                     entry.deadline = self.clock() + self.ttl_seconds
                     if self.store:
                         self.store.activate(scope, entry.session, entry.deadline)
-                        entry.journal_state = 'active'
+                    entry.journal_state = 'active'
                     entry.ready = True
                 elif new_session is not None and new_session != entry.session:
                     raise ValueError('Upstream changed its session identifier')

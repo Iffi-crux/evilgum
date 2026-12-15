@@ -167,7 +167,9 @@ async def test_resource_uri_and_prompt_name_markers_never_reach_audit(build, tmp
     audit = AuditLog(str(audit_path))
     upstream = Upstream()
     async with httpx.AsyncClient(transport=upstream.transport()) as up:
-        app, deps, _, priv = build(roles={"agent-1": ["http_post"]}, upstream=up, audit=audit)
+        # EG-10: resource, template and prompt access is an explicit grant.
+        app, deps, _, priv = build(roles={"agent-1": ["http_post", "resource:*", "resource-template:*", "prompt:*"]},
+                                   upstream=up, audit=audit)
         approve(deps, prompts=[SUMMARY], resources=[README], templates=[FILES])
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
             session = Session(client, priv, LEGACY_VERSION)

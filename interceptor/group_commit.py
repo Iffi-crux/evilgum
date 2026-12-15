@@ -17,7 +17,10 @@ commit each. Guarantees per write are unchanged:
 
 One writer thread per database file owns a connection while there is work and
 closes it after IDLE_SECONDS without any (closing lets SQLite fold the
-write-ahead log back into the database file). A write function receives the
+write-ahead log back into the database file). A writer leaves the registry only
+after its connection is closed, so once it is gone nothing of it holds the file
+open; a write that arrives while it closes is served by it on a fresh
+connection. A write function receives the
 connection inside an open transaction and must not commit or roll back itself.
 
 GATEWAY_SQLITE_GROUP_COMMIT=off restores one connection and one commit per
@@ -115,49 +118,60 @@ class _Writer:
     # -- writer thread -------------------------------------------------------
     def _loop(self):
         _local.writer = self
+        try:
+            self._serve()
+        except BaseException as exc:
+            # Never leave a dead writer registered: its queued writes would wait forever.
+            with _Writer.lock:
+                self._retire()
+                pending = self._drain()
+            self._fail([item for item in pending if item is not _STOP], exc)
+            raise
+
+    def _serve(self):
+        stopping = False
         while True:
             try:
-                first = self.queue.get(timeout=IDLE_SECONDS)
+                first = self.queue.get_nowait() if stopping else self.queue.get(timeout=IDLE_SECONDS)
             except queue.Empty:
+                # Idle, or stopped with every queued write done. Close first and leave
+                # the registry second, so a writer that is observable as gone (absent
+                # from the registry) never still holds its connection or an unfolded
+                # write-ahead log. A write queued while closing reopens the connection.
+                self._close()
                 with _Writer.lock:
-                    idle = self.queue.empty()
-                    if idle:
+                    done = self.queue.empty()
+                    if done:
                         self._retire()
-                if idle:
-                    self._close()
+                if done:
                     return
                 continue
-            batch, stop = [], first is _STOP
-            if not stop:
-                batch.append(first)
-                while len(batch) < MAX_BATCH:
-                    try:
-                        item = self.queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if item is _STOP:
-                        stop = True
-                        break
+            batch, item = [], first
+            while True:
+                if item is _STOP:
+                    stopping = True      # finish what is queued, then close and leave
+                else:
                     batch.append(item)
+                if len(batch) >= MAX_BATCH:
+                    break
+                try:
+                    item = self.queue.get_nowait()
+                except queue.Empty:
+                    break
             if batch:
                 self._commit(batch)
-            if stop:
-                with _Writer.lock:
-                    self._retire()
-                    pending = []
-                    while True:
-                        try:
-                            pending.append(self.queue.get_nowait())
-                        except queue.Empty:
-                            break
-                pending = [item for item in pending if item is not _STOP]
-                if pending:
-                    self._commit(pending)
-                self._close()
-                return
+
+    def _drain(self):
+        pending = []
+        while True:
+            try:
+                pending.append(self.queue.get_nowait())
+            except queue.Empty:
+                return pending
 
     def _retire(self):
-        """Called with the registry lock held: later writes start a new writer."""
+        """Called with the registry lock held, after the connection is closed:
+        later writes start a new writer."""
         if _Writer.writers.get(self.key) is self:
             del _Writer.writers[self.key]
 
@@ -268,7 +282,9 @@ def run(path, write: Callable[[sqlite3.Connection], Any]) -> Any:
 
 
 def close_all(timeout: float = 5.0) -> None:
-    """Finish queued writes, close every writer connection and stop the threads."""
+    """Finish queued writes, close every writer connection and stop the threads.
+    A stopped writer serves what is queued until its queue is empty, closes its
+    connection and only then leaves the registry."""
     with _Writer.lock:
         writers = list(_Writer.writers.values())
         for writer in writers:

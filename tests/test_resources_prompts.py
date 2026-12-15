@@ -19,6 +19,8 @@ from tests.conftest import make_token
 
 SECRET = "Zq9SecretPayload77"
 
+# EG-10: resource, template and prompt access is an explicit grant per role.
+READS = ["resource:*", "resource-template:*", "prompt:*"]
 TOOLS = [{"name": "http_post", "description": "Test tool", "inputSchema": {}}]
 README = {"uri": "repo://docs/readme", "name": "readme", "description": "Project readme", "mimeType": "text/plain"}
 PRIVATE = {"uri": "repo://docs/private", "name": "private", "description": "Unapproved", "mimeType": "text/plain"}
@@ -126,7 +128,7 @@ def gateway(build):
                        taint_mode="coarse", approvals=True, audit=None):
         upstream = Upstream()
         up = httpx.AsyncClient(transport=upstream.transport())
-        app, deps, _, priv = build(roles={"agent-1": ["http_post"]} if roles is None else roles, upstream=up,
+        app, deps, _, priv = build(roles={"agent-1": ["http_post", *READS]} if roles is None else roles, upstream=up,
                                    audit=audit, cfg_overrides={"mcp_upstream_protocol_version": upstream_version,
                                                                "taint_mode": taint_mode})
         if approvals:
@@ -394,7 +396,7 @@ async def test_listing_cursors_are_refused_and_upstream_pages_are_merged(build):
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as up:
-        app, deps, _, priv = build(roles={"agent-1": ["http_post"]}, upstream=up)
+        app, deps, _, priv = build(roles={"agent-1": ["http_post", *READS]}, upstream=up)
         approve(deps, resources=[README, PRIVATE])
         headers = {"Authorization": "Bearer " + make_token(priv), "Accept": "application/json, text/event-stream",
                    "MCP-Protocol-Version": LEGACY_VERSION}

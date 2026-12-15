@@ -7,6 +7,12 @@ from fastapi.responses import JSONResponse
 def create_runtime_admin(deps):
     router = APIRouter(prefix="/admin/security")
 
+    # EG-07: what each kind of emergency stop refuses (specified in emergency_stop.py).
+    principal_wide = ["tools/list", "tools/call", "resources/list", "resources/templates/list", "resources/read",
+                      "prompts/list", "prompts/get", "initialize", "ping", "notifications", "server/discover"]
+    STOP_COVERAGE = {"tenant": principal_wide, "agent": principal_wide,
+                     "tool": ["tools/call (that tool)", "tools/list (hidden)"]}
+
     def runtime():
         if deps.runtime_security is None or deps.audit is None:
             raise HTTPException(503, "Runtime security and audit must be enabled")
@@ -81,6 +87,29 @@ def create_runtime_admin(deps):
             raise HTTPException(503, "Reconciliation uncertain; retry receipt only, not the action")
         return reply({"status": status, "intent_id": intent_id})
 
+    @router.get("/outcomes")
+    async def provider_outcomes(request: Request):
+        # EG-17: this tenant's provider outcomes as distinct states (ACCEPTED: answered,
+        # unproven; COMPLETED: verified receipt; UNKNOWN: failed, timed out or overdue).
+        # Tool names and states only; no coordinates, resources or receipts.
+        import asyncio
+        service = runtime(); principal = request.state.principal
+        params = request.query_params
+        if set(params) - {"limit"} or len(params.multi_items()) != len(params):
+            raise HTTPException(400, "Invalid outcome query fields")
+        try:
+            limit = int(params.get("limit", "25"))
+        except ValueError:
+            raise HTTPException(400, "limit must be an integer 1..200")
+        if not 1 <= limit <= 200:
+            raise HTTPException(400, "limit must be an integer 1..200")
+        audit(principal, "operator_read_outcomes", "summary")
+        try:
+            data = await asyncio.to_thread(service.outcomes.summary, principal.tenant_id, limit)
+        except Exception:
+            raise HTTPException(503, "Outcome storage unavailable")
+        return reply(data)
+
 
     # --- live action policy (hosted portal rules) ---
     import asyncio as _asyncio
@@ -89,7 +118,7 @@ def create_runtime_admin(deps):
     from pathlib import Path as _Path
     policy_lock = _asyncio.Lock()
     GUARDS = ("require_approval", "require_delegation", "sensitive_data", "transaction_policy", "ci_scope",
-              "ci_delegation_max_ttl", "engagement_scope")
+              "ci_delegation_max_ttl", "engagement_scope", "require_receipt")
 
     def mutable_policy():
         policy = deps.action_policy
@@ -168,6 +197,10 @@ def create_runtime_admin(deps):
                 raise HTTPException(400, "Workflow approval is not configured on this gateway")
             if any(key in binding for key in GUARDS if binding.get(key) not in (None, False)) and deps.runtime_security is None:
                 raise HTTPException(400, "Guarded bindings need runtime security")
+            if binding.get("require_receipt") and getattr(deps.runtime_security, "receipt_verifier", None) is None:
+                # EG-17: completion of a receipt-required tool could never be proven here.
+                raise HTTPException(400, "Receipt-required tools need provider receipt keys (PROVIDER_RECEIPT_KEYS_FILE) "
+                                         "on this gateway")
         normalized = candidate.document(); sha = digest(normalized)
         async with policy_lock:
             if expected is not None and digest(policy.document()) != expected:
@@ -305,7 +338,12 @@ def create_runtime_admin(deps):
         if data["kind"] == "tenant": value = principal.tenant_id
         audit(principal, "operator_emergency_revoke", data["kind"]+":"+value)
         service.approvals.emergency_revoke(principal.tenant_id, data["kind"], value)
-        return reply({"status": "containment_active", "kind": data["kind"], "value": value})
+        # EG-07: from this acknowledgement on, no new covered call reaches the upstream.
+        # Calls already dispatched are not interrupted; their number is reported here.
+        from interceptor import emergency_stop
+        return reply({"status": "containment_active", "kind": data["kind"], "value": value,
+                      "in_flight": emergency_stop.in_flight(deps).count(principal.tenant_id),
+                      "covers": STOP_COVERAGE[data["kind"]]})
 
     @router.get("/quarantine")
     async def list_quarantine(request: Request):
@@ -320,7 +358,7 @@ def create_runtime_admin(deps):
     @router.get("/containment")
     async def list_containment(request: Request):
         service = runtime(); principal = request.state.principal
-        return reply({"active": service.approvals.emergency_list(principal.tenant_id)})
+        return reply({"active": service.approvals.emergency_list(principal.tenant_id), "coverage": STOP_COVERAGE})
 
     @router.post("/containment/lift")
     async def lift_containment(request: Request):

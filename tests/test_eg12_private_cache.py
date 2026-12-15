@@ -64,7 +64,7 @@ def gateway(build):
 @pytest.mark.parametrize("client_version,upstream_version", PAIRS)
 async def test_cacheable_results_are_private_and_immediately_stale(gateway, client_version, upstream_version,
                                                                    scope, ttl):
-    client, _ = gateway(client_version, upstream_version, {"alice": ["alpha"]}, cache_scope=scope, ttl_ms=ttl)
+    client, _ = gateway(client_version, upstream_version, {"alice": ["alpha", "resource:*", "resource-template:*", "prompt:*"]}, cache_scope=scope, ttl_ms=ttl)
     for method, params in CACHEABLE:
         response = await client.rpc(method, **params)
         assert response.status_code == 200, (method, response.text)

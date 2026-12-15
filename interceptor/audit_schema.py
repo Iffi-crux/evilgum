@@ -248,6 +248,13 @@ TERMINAL_REASON_CODES = frozenset({
     "workload_revoked", "inventory_unavailable", "upstream_outcome_unknown", "upstream_unreachable",
     "outcome_storage_unavailable", "outcome_unverified", "output_provenance_failed",
     "internal_error", "unspecified",
+    # EG-24: a high-impact pin older than its maximum age that could not be refreshed.
+    "schema_pin_stale", "schema_refresh_unavailable",
+    # EG-25: experimental stateful upstream session outcomes.
+    "upstream_session_unavailable", "upstream_session_ambiguous", "upstream_session_closed",
+    "upstream_session_not_created", "upstream_session_cleanup_pending", "upstream_session_expired",
+    # EG-07: refused under an emergency stop, or the stop store could not be read.
+    "emergency_stop", "emergency_stop_unavailable",
 })
 _GATEWAY_ANSWERED = frozenset({"allow", "protocol_discovery", "protocol_initialize_bridge",
                                "protocol_initialized_bridge"})
@@ -286,3 +293,13 @@ def record_final(event: Any) -> Optional[str]:
     if "correlation_id" in event:
         return None
     return terminal_class(event.get("outcome"))
+
+
+# ---- provider outcomes (EG-17) ------------------------------------------------
+# A provider answer is not proof of an effect. Runtime-security intents record
+# ACCEPTED (answered, unproven), COMPLETED (a verified signed receipt) and UNKNOWN
+# (failed, timed out or overdue) as distinct states; see interceptor.outcomes.
+# The scheduled reconciliation writes these records. They are never terminal
+# (terminal_class returns None for them): they describe an intent, not a request.
+PROVIDER_OUTCOME_RECORDS = ("outcome_overdue", "outcome_reconciled", "outcome_evidence_rejected")
+PROVIDER_OUTCOME_REASON_CODES = frozenset({"receipt_overdue", "intent_stale", "signed_evidence", "evidence_rejected"})

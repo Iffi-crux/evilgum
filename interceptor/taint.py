@@ -6,7 +6,8 @@ Two modes, selected by cfg.taint_mode:
   "coarse" (default): call-graph IFC. A session that touched a SOURCE is tainted;
      a tainted session may not call a SINK. Capability-based (net_egress/shell/
      fs_write/state_write = sink), unclassified tools default-deny, fetch_url is an
-     egress sink, taint scoped to the conversation session with a TTL and untaint.
+     egress sink, taint scoped to the principal (or a verified task; see
+     TaskScopedTaint and docs/CONTAINMENT.md, Boundaries) with a TTL and untaint.
      This is the tested C+H-tier fix.
 
   "value" (R9, the market differentiator): VALUE-LEVEL IFC. We fingerprint the data
@@ -566,3 +567,177 @@ def _key_texts(value, skip_top=frozenset(), _top=True):
     elif isinstance(value, (list, tuple)):
         for child in value:
             yield from _key_texts(child, skip_top, False)
+
+
+# ---- EG-13: principal and task scopes ----
+#
+# A taint scope string is the principal scope (Principal.scope_id: JSON
+# [tenant, sid]) or, for a call with a verified task claim or a legacy alias,
+# JSON [tenant, sid, {"task", "inherits", "legacy"}] (Principal.taint_scope).
+# Storage keys:
+#   P          [tenant, sid]              calls outside any task
+#   T(t)       [tenant, sid, "task", t]   calls inside task t
+#   AGG        [tenant, sid, "tasks"]     every task's state, for principal-level calls
+#   L          [tenant, legacy]           read-only state of the principal's earlier sid
+# Routing (writes / reads):
+#   no task:   P            /  P, AGG (task isolation on), L
+#   task t:    T(t), AGG    /  T(t), P, T(inherited)..., L
+# So a principal-level call sees every task, a new task starts from the
+# principal's history, and only sibling tasks (and their live state) are apart.
+# Saturation markers travel with the values.
+
+_PRIVATE_PREFIX = "private-read:"     # containment.PRIVATE_SCOPE_PREFIX (not imported: avoids a cycle)
+
+
+def _scope_key(*parts) -> str:
+    import json
+    return json.dumps(list(parts), separators=(",", ":"), ensure_ascii=True)
+
+
+class _Route(NamedTuple):
+    read: Tuple[str, ...]
+    write: Tuple[str, ...]
+
+
+def _route(scope: str, task_isolation: bool) -> "Optional[_Route]":
+    """Storage scopes for a scope string; None = use the string as it is."""
+    import json
+    prefix = ""
+    body = scope
+    if isinstance(scope, str) and scope.startswith(_PRIVATE_PREFIX):
+        prefix, body = _PRIVATE_PREFIX, scope[len(_PRIVATE_PREFIX):]
+    try:
+        value = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value[:2]):
+        return None
+    if len(value) == 2:
+        if not task_isolation:
+            return None
+        tenant, sid = value
+        principal = prefix + _scope_key(tenant, sid)
+        return _Route((principal, prefix + _scope_key(tenant, sid, "tasks")), (principal,))
+    if len(value) != 3 or not isinstance(value[2], dict):
+        return None
+    tenant, sid, extra = value
+    principal = prefix + _scope_key(tenant, sid)
+    legacy = extra.get("legacy")
+    legacy_read = (prefix + _scope_key(tenant, legacy),) if isinstance(legacy, str) and legacy else ()
+    task = extra.get("task") if task_isolation else None
+    if not task:
+        tasks = (prefix + _scope_key(tenant, sid, "tasks"),) if task_isolation else ()
+        return _Route((principal,) + tasks + legacy_read, (principal,))
+    own = prefix + _scope_key(tenant, sid, "task", task)
+    inherited = tuple(prefix + _scope_key(tenant, sid, "task", t) for t in extra.get("inherits") or ())
+    return _Route((own, principal) + inherited + legacy_read, (own, prefix + _scope_key(tenant, sid, "tasks")))
+
+
+class _ScopedView:
+    """One decision's view of the engine over several storage scopes. The
+    decision logic is TaintEngine's own, run with this object as self."""
+    evaluate_tool_call = TaintEngine.evaluate_tool_call
+    _args_carry_tainted = TaintEngine._args_carry_tainted
+    _matched_sources = TaintEngine._matched_sources
+
+    def __init__(self, engine, route: _Route):
+        self._engine = engine
+        self._route = route
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    async def get_level(self, _scope) -> TaintLevel:
+        for scope in self._route.read:
+            if await self._engine.get_level(scope) == TaintLevel.TAINTED:
+                return TaintLevel.TAINTED
+        return TaintLevel.CLEAN
+
+    async def mark_tainted(self, _scope) -> None:
+        for scope in self._route.write:
+            await self._engine.mark_tainted(scope)
+
+    async def _lookup(self, _scope, fps) -> TaintLookup:
+        fps = set(fps)
+        saturated = nonempty = False
+        sources: Dict[str, Set[Optional[str]]] = {}
+        for scope in self._route.read:
+            look = await self._engine._lookup(scope, fps)
+            saturated = saturated or look.saturated
+            nonempty = nonempty or look.nonempty
+            if look.found:
+                found_sources = (look.sources if look.sources is not None
+                                 else await self._engine._value_sources(scope, look.found))
+                for fp in look.found:
+                    sources.setdefault(fp, set()).update(found_sources.get(fp) or {None})
+        return TaintLookup(saturated, nonempty, set(sources), sources)
+
+    async def _value_sources(self, _scope, fps) -> Dict[str, Set[Optional[str]]]:
+        fps = list(fps)
+        look = await self._lookup(_scope, fps)
+        return {fp: set(look.sources.get(fp) or {None}) for fp in fps}
+
+
+class TaskScopedTaint:
+    """Routes principal and task scope strings of one engine (see _route).
+    Anything else, and everything with task isolation off and no legacy
+    alias, goes to the engine unchanged."""
+
+    def __init__(self, engine, cfg):
+        self._engine = engine
+        self._isolation = bool(getattr(cfg, "task_isolation", False))
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    def route(self, scope: str) -> "Optional[_Route]":
+        return _route(scope, self._isolation)
+
+    def get_lock(self, scope: str):
+        return self._engine.get_lock(scope)
+
+    async def get_level(self, scope: str) -> TaintLevel:
+        route = self.route(scope)
+        if route is None:
+            return await self._engine.get_level(scope)
+        return await _ScopedView(self._engine, route).get_level(scope)
+
+    async def mark_tainted(self, scope: str) -> None:
+        route = self.route(scope)
+        if route is None:
+            return await self._engine.mark_tainted(scope)
+        await _ScopedView(self._engine, route).mark_tainted(scope)
+
+    async def capture_source_output(self, scope: str, result: Any, request_arguments: Any = None,
+                                    source_tool: "str | None" = None) -> int:
+        route = self.route(scope)
+        if route is None:
+            return await self._engine.capture_source_output(scope, result, request_arguments, source_tool=source_tool)
+        captured = 0
+        for target in route.write:
+            captured = await self._engine.capture_source_output(target, result, request_arguments,
+                                                                 source_tool=source_tool)
+        return captured
+
+    async def evaluate_tool_call(self, scope: str, tool_name: str, arguments: Any = None,
+                                 declared_parameters=frozenset(), **kwargs) -> bool:
+        route = self.route(scope)
+        if route is None:
+            return await self._engine.evaluate_tool_call(scope, tool_name, arguments, declared_parameters, **kwargs)
+        return await _ScopedView(self._engine, route).evaluate_tool_call(
+            scope, tool_name, arguments, declared_parameters, **kwargs)
+
+
+def task_scoped(engine, cfg) -> TaskScopedTaint:
+    """The engine as the gateway's taint decisions use it (EG-13)."""
+    if isinstance(engine, TaskScopedTaint):
+        return engine
+    return TaskScopedTaint(engine, cfg)
+
+
+def taint_scope_of(principal, cfg) -> str:
+    """The taint scope string of a principal: task-scoped only for a verified task claim."""
+    scoped = getattr(principal, "taint_scope", None)
+    if callable(scoped):
+        return scoped(bool(getattr(cfg, "task_isolation", False)))
+    return principal.scope_id

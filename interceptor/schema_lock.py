@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -67,6 +68,10 @@ class SchemaLock:
         self.enforce = enforce
         self.learn = learn
         self.verified: set[str] = set()
+        # EG-24: when each verified tool's live definition last matched its pin
+        # (self.clock seconds). Only check() sets it; drift or failure clears it.
+        self.observed_at: Dict[str, float] = {}
+        self.clock = time.monotonic
         self.quarantined: set[str] = set()
         self.durable_state = None
         self.input_validators = {}
@@ -163,6 +168,7 @@ class SchemaLock:
         if expected is not None and computed != expected:
             self.quarantined.add(name)
             self.verified.discard(name)
+            self.observed_at.pop(name, None)
             self.input_validators.pop(name, None)
             self.output_validators.pop(name, None)
             self.header_mappings.pop(name, None)
@@ -190,6 +196,7 @@ class SchemaLock:
                 self.output_validators.pop(name, None)
                 self.header_mappings.pop(name, None)
                 self.verified.discard(name)
+                self.observed_at.pop(name, None)
                 return Verdict(False, "Unsupported or invalid input schema; tool unavailable")
             compiled = (validator, output_validator)
             self._compiled[computed] = compiled
@@ -203,12 +210,14 @@ class SchemaLock:
         if expected is None:  # learning mode
             self.locks[name] = computed
             self.verified.add(name)
+            self.observed_at[name] = self.clock()
             self.input_validators[name] = validator
             if output_validator is not None:
                 self.output_validators[name] = output_validator
             return Verdict(ok=True, newly_pinned=True)
 
         self.verified.add(name)
+        self.observed_at[name] = self.clock()
         self.input_validators[name] = validator
         if output_validator is not None:
             self.output_validators[name] = output_validator
@@ -221,6 +230,20 @@ class SchemaLock:
         definition in this process (for example, just after a restart)."""
         return (self.enforce and isinstance(name, str) and name in self.locks
                 and name not in self.verified and name not in self.quarantined)
+
+    def observation_age(self, name: str) -> Optional[float]:
+        """Seconds since the tool's live definition last matched its pin, or
+        None if it has not matched in this process (EG-24)."""
+        if name not in self.verified or name in self.quarantined:
+            return None
+        observed = self.observed_at.get(name)
+        return None if observed is None else max(0.0, self.clock() - observed)
+
+    def observation_stale(self, name: str, max_age: float) -> bool:
+        """True unless the tool matched its pin within ``max_age`` seconds.
+        An unknown observation time is stale (fail closed)."""
+        age = self.observation_age(name)
+        return age is None or age > max_age
 
     def export(self) -> Dict[str, Dict[str, str]]:
         exported = {"tools": dict(self.locks)}
