@@ -1,0 +1,1395 @@
+{
+  "review_date": "2026-10-18",
+  "scope": "Current local EvilGum core source and synthetic tests; no production inspection or changes; enterprise audit inputs read-only",
+  "source_sha256": "7a736170b74269b8f54e9284a9d84c71a26fa503ea1a3d2085aca2b005d88856",
+  "method": "Manual full-record review; machine checks only verify ID completeness, file/test references and successful current test cases. Original research sources were not revalidated on the web.",
+  "definitions": {
+    "verified_complete": "Whole stated problem closed at its actual boundary, including real integration and bypass evidence.",
+    "partial": "Relevant tested control exists, but full problem is not closed; includes explicitly labeled standalone helpers.",
+    "missing": "No implementation demonstrated for the defining problem; generic nearby controls do not count.",
+    "research_only": "Insufficiently concrete defect or vendor marketing; no defensible solved/not-solved claim."
+  },
+  "counts": {
+    "partial": 31,
+    "missing": 8,
+    "research_only": 2,
+    "covered": 7
+  },
+  "fresh_local_tests": 346,
+  "junit_sha256": "56fbe7446350a5c2f49cb7eff24c99ce0eb6a2f86a03b5f92c4c304c7010d048",
+  "controls": {
+    "auth": {
+      "implementation": "interceptor/auth.py",
+      "implementation_sha256": "297de4731364b6dbec88a9056d27f7a2622aac1ea08e5ced03aa72581561aa9b",
+      "verified_control": "Gateway JWT audience, issuer and expiry rejection",
+      "boundary": "Gateway tests with synthetic identities; not downstream OAuth consent or IdP federation",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_hardening.py::test_ag01_wrong_audience_rejected",
+          "line": 59,
+          "passed_cases": 1,
+          "sha256": "b6ef4f0fdc3496a32bb4cb8e7740985d49694735c18047dcdbad5b4092d6238a"
+        },
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_auth08_wrong_issuer_rejected",
+          "line": 57,
+          "passed_cases": 1,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        },
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_auth06_expired_rejected",
+          "line": 49,
+          "passed_cases": 1,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        }
+      ]
+    },
+    "action": {
+      "implementation": "interceptor/action_policy.py",
+      "implementation_sha256": "d7d61440b6554112d7c2eebbe520e78b513e59ab45c2f5a56ba0023ade42f63f",
+      "verified_control": "Exact configured tenant/agent/action/resource decisions",
+      "boundary": "Synthetic policy/effect tests; policy is not a live downstream permission lookup",
+      "tests": [
+        {
+          "nodeid": "tests/test_action_policy.py::test_exact_grant_allows_legitimate_side_effect",
+          "line": 27,
+          "passed_cases": 1,
+          "sha256": "5bdc47628d44a7bb5b2407139b1ec5cf0286e03d54d8903bc7d8f44e8ea23e70"
+        },
+        {
+          "nodeid": "tests/test_action_policy.py::test_ungranted_coordinates_block_before_side_effect",
+          "line": 42,
+          "passed_cases": 5,
+          "sha256": "5bdc47628d44a7bb5b2407139b1ec5cf0286e03d54d8903bc7d8f44e8ea23e70"
+        },
+        {
+          "nodeid": "tests/test_action_policy.py::test_explicit_deny_wins",
+          "line": 49,
+          "passed_cases": 1,
+          "sha256": "5bdc47628d44a7bb5b2407139b1ec5cf0286e03d54d8903bc7d8f44e8ea23e70"
+        }
+      ]
+    },
+    "runtime": {
+      "implementation": "interceptor/runtime_security.py",
+      "implementation_sha256": "02f3b966a50dc9b847ccff7b51f8397eef403a99dc10ff9a6f2b6f68cf949167",
+      "verified_control": "Approvals and delegation checked before gateway forwarding; replay/revocation denied",
+      "boundary": "Mock provider plus official SDK loopback; enforced only on routed supported traffic",
+      "tests": [
+        {
+          "nodeid": "tests/test_runtime_security.py::test_gateway_dispatch_boundary",
+          "line": 36,
+          "passed_cases": 14,
+          "sha256": "b80aedf10d3b6a55737f55233193c823bafbc19accff6b3deb8d68fd7d022d46"
+        },
+        {
+          "nodeid": "tests/test_runtime_security.py::test_official_mcp_sdk_approval_through_real_loopback",
+          "line": 123,
+          "passed_cases": 1,
+          "sha256": "b80aedf10d3b6a55737f55233193c823bafbc19accff6b3deb8d68fd7d022d46"
+        }
+      ]
+    },
+    "admin": {
+      "implementation": "interceptor/runtime_admin.py",
+      "implementation_sha256": "47c449d4a01dee738b9b2989124ae2aa467292577421f88bf4aa2c855ecce1dd",
+      "verified_control": "Tenant-scoped authenticated operator approval and containment APIs",
+      "boundary": "Synthetic admin JWTs; no human identity enrollment or real operator acceptance",
+      "tests": [
+        {
+          "nodeid": "tests/test_runtime_admin.py::test_operator_approval_boundary",
+          "line": 9,
+          "passed_cases": 9,
+          "sha256": "705112ade3a731e2ddab04d0de0a2def91bfd09d8ee9f5952302076a968af230"
+        },
+        {
+          "nodeid": "tests/test_runtime_admin.py::test_containment_and_revoke_are_tenant_scoped",
+          "line": 38,
+          "passed_cases": 1,
+          "sha256": "705112ade3a731e2ddab04d0de0a2def91bfd09d8ee9f5952302076a968af230"
+        }
+      ]
+    },
+    "delegation": {
+      "implementation": "interceptor/delegation.py",
+      "implementation_sha256": "3cb7f0fcd898b1ca5884a1817d5e0aa2faedbadd47d7a2b50e691634fc689dc2",
+      "verified_control": "Attenuation and persisted ancestor revocation",
+      "boundary": "Gateway-specific tokens; not OAuth token exchange or downstream grant revocation",
+      "tests": [
+        {
+          "nodeid": "tests/test_phase4_delegation.py::test_valid_attenuation_and_chain",
+          "line": 6,
+          "passed_cases": 1,
+          "sha256": "05caab0965b1695e1bfff776b467721a56aa1ebc9e96e23a1f5131afce7c8683"
+        },
+        {
+          "nodeid": "tests/test_phase4_delegation.py::test_privilege_expansion_rejected",
+          "line": 11,
+          "passed_cases": 1,
+          "sha256": "05caab0965b1695e1bfff776b467721a56aa1ebc9e96e23a1f5131afce7c8683"
+        },
+        {
+          "nodeid": "tests/test_runtime_security.py::test_delegation_restart_preserves_ancestor_revocation",
+          "line": 100,
+          "passed_cases": 1,
+          "sha256": "b80aedf10d3b6a55737f55233193c823bafbc19accff6b3deb8d68fd7d022d46"
+        }
+      ]
+    },
+    "audit": {
+      "implementation": "interceptor/audit.py",
+      "implementation_sha256": "2824e7eae9611b28da8ebbb3cf609fe39c8ea8bf77de0a3ce24d549577b23d5b",
+      "verified_control": "Tamper-evident decision records and fail-closed required audit",
+      "boundary": "Local file chain; not immutable external storage or compliance certification",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_audit.py::test_audit_tamper_detected",
+          "line": 19,
+          "passed_cases": 1,
+          "sha256": "4335c14cb19d706f36c6f88ed9401ae84cff119fdfe7f65d0f22be07f1935512"
+        },
+        {
+          "nodeid": "tests/test_v6_audit.py::test_proxy_logs_denials_and_allows",
+          "line": 40,
+          "passed_cases": 1,
+          "sha256": "4335c14cb19d706f36c6f88ed9401ae84cff119fdfe7f65d0f22be07f1935512"
+        },
+        {
+          "nodeid": "tests/test_phase1_reliability.py::test_audit_failure_prevents_forwarding",
+          "line": 84,
+          "passed_cases": 1,
+          "sha256": "b9c1892724475eb9f69e036caf9e0fac224a688f38293df2beb507aea33e5b73"
+        }
+      ]
+    },
+    "mcp": {
+      "implementation": "interceptor/proxy.py",
+      "implementation_sha256": "75b60d285ae47c55ec891a3718f5ce3b6f5c5c82b9bba64d774d2697b607e0f7",
+      "verified_control": "Supported HTTP MCP SDK discovery/calls and explicit unsupported-request rejection",
+      "boundary": "One SDK loopback path; not full desktop/client/stdio compatibility",
+      "tests": [
+        {
+          "nodeid": "tests/test_mcp_transport.py::test_official_sdk_discovery_calls_denials_and_reconnect",
+          "line": 47,
+          "passed_cases": 1,
+          "sha256": "576c40d64a052bd2aab48fd74d1f26a5d3cc2fb915ecb1222fadaa7a6dc9b154"
+        },
+        {
+          "nodeid": "tests/test_mcp_boundary.py::test_unsupported_requests_never_forward",
+          "line": 34,
+          "passed_cases": 19,
+          "sha256": "26b044e46394b6ee97246833db3b882a89d7b4939275d3f80fbaddfaa755a63a"
+        }
+      ]
+    },
+    "input": {
+      "implementation": "interceptor/input_schema.py",
+      "implementation_sha256": "b4dbe20eae9021ed8d98b1b3466323ae7299d489ed52eff3b00ee354b44c28ae",
+      "verified_control": "Reviewed input constraints enforced before provider effects",
+      "boundary": "Bounded offline schema subset; unsupported keywords rejected; real n8n/Gemini acceptance pending",
+      "tests": [
+        {
+          "nodeid": "tests/test_input_schema_boundary.py::test_constraints_enforced_before_provider_effect",
+          "line": 22,
+          "passed_cases": 7,
+          "sha256": "4f0b72163bd3cc9a309146d34fe26b3948709dee0eeeb55374d4960873e4fcbc"
+        },
+        {
+          "nodeid": "tests/test_input_schema_boundary.py::test_unsupported_constraints_are_rejected_not_removed",
+          "line": 42,
+          "passed_cases": 7,
+          "sha256": "4f0b72163bd3cc9a309146d34fe26b3948709dee0eeeb55374d4960873e4fcbc"
+        }
+      ]
+    },
+    "oracle": {
+      "implementation": "interceptor/runtime_security.py",
+      "implementation_sha256": "02f3b966a50dc9b847ccff7b51f8397eef403a99dc10ff9a6f2b6f68cf949167",
+      "verified_control": "Separate-process destination database independently confirms effects and timeout uncertainty",
+      "boundary": "Disposable local provider, not live GitHub/native business authorization",
+      "tests": [
+        {
+          "nodeid": "tests/test_independent_effect_oracle.py::test_independent_destination_state",
+          "line": 14,
+          "passed_cases": 3,
+          "sha256": "ef894365bf25bf2ae4126d2e2b41cc2b9fd3da55c11253a1b349dbe29fd8855b"
+        }
+      ]
+    },
+    "strict_tenant": {
+      "implementation": "interceptor/auth.py",
+      "implementation_sha256": "297de4731364b6dbec88a9056d27f7a2622aac1ea08e5ced03aa72581561aa9b",
+      "verified_control": "Strict tenant identity and equal-agent cross-tenant denial",
+      "boundary": "Production loader defaults strict; legacy embedded configuration may opt out",
+      "tests": [
+        {
+          "nodeid": "tests/test_tenant_identity_boundary.py::test_missing_malformed_or_conflicting_tenant_cannot_dispatch",
+          "line": 9,
+          "passed_cases": 8,
+          "sha256": "1cefae06e6e7ae7566df27d0b3c33545384387159e799570b3ebb1ff8011bef6"
+        },
+        {
+          "nodeid": "tests/test_tenant_identity_boundary.py::test_equal_agent_names_do_not_grant_cross_tenant_access",
+          "line": 21,
+          "passed_cases": 2,
+          "sha256": "1cefae06e6e7ae7566df27d0b3c33545384387159e799570b3ebb1ff8011bef6"
+        }
+      ]
+    },
+    "schema": {
+      "implementation": "interceptor/schema_lock.py",
+      "implementation_sha256": "849ffd139e86c04802d947bf7881ca59a9381baf2dfb41c6c2502af8af4abc0e",
+      "verified_control": "Schema/description pin drift quarantine",
+      "boundary": "Argument checks now enforce a bounded schema subset; no equivalence-preserving schema conversion",
+      "tests": [
+        {
+          "nodeid": "tests/test_beta_gates.py::test_pin_requires_observation_and_drift_stays_quarantined",
+          "line": 20,
+          "passed_cases": 1,
+          "sha256": "ccf6380a23d00e072e66e9dbbb85c17131fac0b6913c6fd2993580b7cf33eec5"
+        },
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_sch04_description_poisoning_blocked",
+          "line": 166,
+          "passed_cases": 1,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        }
+      ]
+    },
+    "network": {
+      "implementation": "interceptor/pinned_https.py",
+      "implementation_sha256": "3200e0406caedd204a28af019351d334dd7f6014129417885ee14dc8853188b9",
+      "verified_control": "Allowlisted public HTTPS destination checks and pinned connection implementation",
+      "boundary": "Resolver/socket/TLS are mocked in these regressions; no hostile real DNS/TLS or dual-stack exercise",
+      "tests": [
+        {
+          "nodeid": "tests/test_signed_policy_and_transport.py::test_transport_connects_numeric_ip_but_preserves_tls_hostname",
+          "line": 32,
+          "passed_cases": 1,
+          "sha256": "cc24a4c499dc586bd0f25a2e8d80b80740ec246f2f2b5f4bdd308711d018c745"
+        },
+        {
+          "nodeid": "tests/test_signed_policy_and_transport.py::test_dns_rebinding_denied_before_tls_or_http",
+          "line": 49,
+          "passed_cases": 1,
+          "sha256": "cc24a4c499dc586bd0f25a2e8d80b80740ec246f2f2b5f4bdd308711d018c745"
+        },
+        {
+          "nodeid": "tests/test_phase8_adapters.py::test_private_and_metadata_addresses_fail",
+          "line": 15,
+          "passed_cases": 5,
+          "sha256": "0b7249913b41b03811c578e84b74703b9e1b6fd5363b97dd72b004687816f642"
+        }
+      ]
+    },
+    "taint": {
+      "implementation": "interceptor/taint.py",
+      "implementation_sha256": "e90eaf07d2f8c3a6875993fa5e481225d3d46d598383b893e71dede8151e3a5f",
+      "verified_control": "Configured source-to-sink blocking and tested encoded/chunked fingerprints",
+      "boundary": "No arbitrary transformation proof, whole-agent memory tracking or uncontrolled egress containment",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_hardening.py::test_ag05_fetch_url_is_egress_sink_blocked_after_taint",
+          "line": 129,
+          "passed_cases": 1,
+          "sha256": "b6ef4f0fdc3496a32bb4cb8e7740985d49694735c18047dcdbad5b4092d6238a"
+        },
+        {
+          "nodeid": "tests/test_v6_remaining.py::test_r9_coarse_mode_still_default_blocks",
+          "line": 100,
+          "passed_cases": 1,
+          "sha256": "62012ec8320fe4ff47dcdefdecbe492792c14fd7ab1c8e005d21b7b0d8e8a9eb"
+        },
+        {
+          "nodeid": "tests/test_review_regressions.py::test_review_taint_bypasses",
+          "line": 14,
+          "passed_cases": 3,
+          "sha256": "23eaf7135a5cc57be33f00fefbef55ba6dd7f630daa4085b12c0518c0b4d319a"
+        }
+      ]
+    },
+    "waf": {
+      "implementation": "mesh/semantic_waf.py",
+      "implementation_sha256": "c5f070858287c84cb81b22b9de6f0fff843b0ff72aa1abbc56dd086b29b727c3",
+      "verified_control": "Selected attack-signature rejection and benign controls",
+      "boundary": "Not a representative prompt-injection precision/recall benchmark",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_waf03_each_signature_blocked",
+          "line": 197,
+          "passed_cases": 5,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        },
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_waf05_benign_base64_not_blocked_or_mangled",
+          "line": 213,
+          "passed_cases": 1,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        }
+      ]
+    },
+    "modes": {
+      "implementation": "interceptor/proxy.py",
+      "implementation_sha256": "75b60d285ae47c55ec891a3718f5ce3b6f5c5c82b9bba64d774d2697b607e0f7",
+      "verified_control": "Shadow observation versus enforce blocking behavior",
+      "boundary": "Legacy/general gateway controls; guarded runtime requires enforce mode; no customer rollout study",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_observability.py::test_shadow02_would_block_recorded",
+          "line": 43,
+          "passed_cases": 1,
+          "sha256": "8e4a977a08784b9f0cca84d73c5f04d3503fc71cba04185740886249ce9550bf"
+        },
+        {
+          "nodeid": "tests/test_v6_observability.py::test_shadow05_enforce_still_blocks",
+          "line": 91,
+          "passed_cases": 1,
+          "sha256": "8e4a977a08784b9f0cca84d73c5f04d3503fc71cba04185740886249ce9550bf"
+        }
+      ]
+    },
+    "privacy": {
+      "implementation": "interceptor/proxy.py",
+      "implementation_sha256": "75b60d285ae47c55ec891a3718f5ce3b6f5c5c82b9bba64d774d2697b607e0f7",
+      "verified_control": "Selected response PII and error-channel handling",
+      "boundary": "Synthetic detector; not log-store privacy, retention or multimodal DLP assurance",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_hardening.py::test_ag09_response_pii_redacted",
+          "line": 225,
+          "passed_cases": 1,
+          "sha256": "b6ef4f0fdc3496a32bb4cb8e7740985d49694735c18047dcdbad5b4092d6238a"
+        },
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_dlp08_error_channel_stripped",
+          "line": 271,
+          "passed_cases": 1,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        }
+      ]
+    },
+    "receipt": {
+      "implementation": "interceptor/provider_receipts.py",
+      "implementation_sha256": "2373b88bdc5c4ae763caf8031c26dd2701cb42102ab67b7e8fbefe62a7232c7a",
+      "verified_control": "Pinned signed receipts bound to exact intent; uncertain outcomes preserved",
+      "boundary": "Trusted signer statement, not independently observed authoritative destination state",
+      "tests": [
+        {
+          "nodeid": "tests/test_provider_receipts.py::test_receipts_through_gateway",
+          "line": 24,
+          "passed_cases": 15,
+          "sha256": "e5136e321d8f72c61e12082aff00ee78475234c61918984d7318329c98b52928"
+        },
+        {
+          "nodeid": "tests/test_provider_receipts.py::test_event_id_cannot_be_reused_for_another_intent",
+          "line": 74,
+          "passed_cases": 1,
+          "sha256": "e5136e321d8f72c61e12082aff00ee78475234c61918984d7318329c98b52928"
+        }
+      ]
+    },
+    "coverage": {
+      "implementation": "interceptor/coverage.py",
+      "implementation_sha256": "b6c820dcd05919fec0e3db1f66b1b279584436918f7e2c90405d8acfabad485c",
+      "verified_control": "Attribution/replay checks for supplied provider observations",
+      "boundary": "Standalone observation ledger; no inventory crawler or comprehensive provider event collector",
+      "tests": [
+        {
+          "nodeid": "tests/test_phase2_coverage.py::test_direct_provider_call_is_reported_as_bypass",
+          "line": 13,
+          "passed_cases": 1,
+          "sha256": "f4e375e9af042538a83d3b848469bdf3b0c8b814c5f9741214558ea4e95e629f"
+        },
+        {
+          "nodeid": "tests/test_review_regressions.py::test_coverage_durable_replay_and_event_idempotency",
+          "line": 56,
+          "passed_cases": 1,
+          "sha256": "23eaf7135a5cc57be33f00fefbef55ba6dd7f630daa4085b12c0518c0b4d319a"
+        }
+      ]
+    },
+    "supply": {
+      "implementation": "interceptor/supply_chain.py",
+      "implementation_sha256": "d40939eb3ebe27a26df9574c54e3ae4bbee2c05bce5d1a97265f1efa20f358ed",
+      "verified_control": "Standalone config scan and integrated signed gateway-policy loading",
+      "boundary": "Scanner is not a mandatory coding-agent launch hook; policy signature does not attest remote executable bytes",
+      "tests": [
+        {
+          "nodeid": "tests/test_phase7_supply_chain.py::test_project_config_scanner_flags_execution_but_allows_data",
+          "line": 30,
+          "passed_cases": 1,
+          "sha256": "cb139bfb66f710b14970b2a7176e9c48aa58c81a9af20f3eb83bfbedb16299d6"
+        },
+        {
+          "nodeid": "tests/test_signed_policy_and_transport.py::test_signed_policy_actual_bytes_rollback_and_tamper",
+          "line": 13,
+          "passed_cases": 1,
+          "sha256": "cc24a4c499dc586bd0f25a2e8d80b80740ec246f2f2b5f4bdd308711d018c745"
+        }
+      ]
+    },
+    "oauth": {
+      "implementation": "interceptor/adapter_security.py",
+      "implementation_sha256": "937746a4197a03a3243527d3d51d1805f16f85b322d1797943c359f1de2a87ab",
+      "verified_control": "Standalone exact redirect/resource allowlist helper",
+      "boundary": "Not wired into an OAuth client flow; does not fix an upstream SDK vulnerability",
+      "tests": [
+        {
+          "nodeid": "tests/test_phase8_adapters.py::test_oauth_exact_redirect_and_resource_boundary",
+          "line": 25,
+          "passed_cases": 1,
+          "sha256": "0b7249913b41b03811c578e84b74703b9e1b6fd5363b97dd72b004687816f642"
+        }
+      ]
+    },
+    "recovery": {
+      "implementation": "interceptor/durable_state.py",
+      "implementation_sha256": "b047b7a7e3d060d56bd8caf546f404f49284a7f88de681283c65f14380ac2eaa",
+      "verified_control": "Single-worker guard, atomic approval consumption and SQLite recovery",
+      "boundary": "Local processes/storage, not distributed worker/node availability",
+      "tests": [
+        {
+          "nodeid": "tests/test_phase1_reliability.py::test_second_worker_is_rejected",
+          "line": 65,
+          "passed_cases": 1,
+          "sha256": "b9c1892724475eb9f69e036caf9e0fac224a688f38293df2beb507aea33e5b73"
+        },
+        {
+          "nodeid": "tests/test_process_recovery.py::test_one_approval_across_independent_processes",
+          "line": 14,
+          "passed_cases": 1,
+          "sha256": "f79761233d210ac56b606e1c5f0e6924d7636d35b3b7a1748943c4f766ca4f7a"
+        },
+        {
+          "nodeid": "tests/test_process_recovery.py::test_consistent_backup_restore_preserves_security_decisions",
+          "line": 43,
+          "passed_cases": 1,
+          "sha256": "f79761233d210ac56b606e1c5f0e6924d7636d35b3b7a1748943c4f766ca4f7a"
+        }
+      ]
+    },
+    "rate": {
+      "implementation": "interceptor/rate_limiter.py",
+      "implementation_sha256": "3726aa72b1e26e5b7967fea7a65b3e0f83c38e6e29de5a354b556eb4c86c444b",
+      "verified_control": "Per-tenant request budget enforcement",
+      "boundary": "Fakeredis and synthetic requests; not query cost, telemetry budgets or cluster capacity",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_dos03_rate_limit_exhaustion",
+          "line": 312,
+          "passed_cases": 1,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        },
+        {
+          "nodeid": "tests/test_v6_tenancy.py::test_iso02_rate_limit_is_per_tenant",
+          "line": 54,
+          "passed_cases": 1,
+          "sha256": "80925c2281892e6a93893506f7f73b1d004cb1cbef2b20f1ae69d77a8d3de816"
+        }
+      ]
+    },
+    "tenant": {
+      "implementation": "interceptor/admin.py",
+      "implementation_sha256": "1bcacee57689fc3e6d4494ecd9d7c84fc7ea46f60483bf8f4a09810ea70d781e",
+      "verified_control": "Tested tenant isolation for admin and taint state",
+      "boundary": "Not a complete penetration test of every hosted product path",
+      "tests": [
+        {
+          "nodeid": "tests/test_beta_gates.py::test_real_admin_routes_cannot_read_or_mutate_other_tenant",
+          "line": 60,
+          "passed_cases": 1,
+          "sha256": "ccf6380a23d00e072e66e9dbbb85c17131fac0b6913c6fd2993580b7cf33eec5"
+        },
+        {
+          "nodeid": "tests/test_v6_tenancy.py::test_iso01_taint_does_not_bleed_across_tenants",
+          "line": 33,
+          "passed_cases": 1,
+          "sha256": "80925c2281892e6a93893506f7f73b1d004cb1cbef2b20f1ae69d77a8d3de816"
+        }
+      ]
+    },
+    "boot": {
+      "implementation": "interceptor/config.py",
+      "implementation_sha256": "e8b780d10b8cf3bbb004579aed5aeb929c7f69973142f05fdfef79f14ea0d851",
+      "verified_control": "Selected unsafe production settings rejected",
+      "boundary": "Not an audit of every deployment, relay, secret rotation or client session",
+      "tests": [
+        {
+          "nodeid": "tests/test_v6_enterprise.py::test_boot01_verify_false_in_prod_refused",
+          "line": 370,
+          "passed_cases": 1,
+          "sha256": "b3f8dbbd3f4466f5b3dae8654fb0863b37bd75726dfefa334b8e1561c3cf4777"
+        },
+        {
+          "nodeid": "tests/test_v6_hardening.py::test_ag01_boot_refuses_placeholder_secret",
+          "line": 67,
+          "passed_cases": 1,
+          "sha256": "b6ef4f0fdc3496a32bb4cb8e7740985d49694735c18047dcdbad5b4092d6238a"
+        }
+      ]
+    },
+    "github": {
+      "implementation": "interceptor/github_adapter.py",
+      "implementation_sha256": "e3501a501b00dfda1f26f6142b40e36019f45a18c85470f4e56ee9bea52990a2",
+      "verified_control": "Exact allowlisted GitHub issue write through adapter; replay/direct unsigned call denied",
+      "boundary": "Fake GitHub responses; no real repository acceptance yet",
+      "tests": [
+        {
+          "nodeid": "tests/test_github_adapter.py::test_gateway_to_adapter_to_provider_and_signed_receipt",
+          "line": 38,
+          "passed_cases": 1,
+          "sha256": "77ebc6e751be6ac49e5db939e5f365bbb86418ee428d87c67c4dc356a3209100"
+        },
+        {
+          "nodeid": "tests/test_github_adapter.py::test_repositories_and_arguments_fail_before_http",
+          "line": 24,
+          "passed_cases": 4,
+          "sha256": "77ebc6e751be6ac49e5db939e5f365bbb86418ee428d87c67c4dc356a3209100"
+        }
+      ]
+    },
+    "threat_model": {
+      "implementation": "interceptor/threat_model.py",
+      "implementation_sha256": "906f0521603b6e1fd083a79d74f3d54fb1a85cf95fea633f25b82429d6f3a2ae",
+      "verified_control": "Executable eight-risk local engineering model, evidence gate and compound output-to-approved-sink denial",
+      "boundary": "Not an external standard, exhaustive taxonomy, staging test or external incident reproduction",
+      "tests": [
+        {
+          "nodeid": "tests/test_phase14_threat_model.py::test_poisoned_transform_cannot_spend_approval_on_sink",
+          "line": 17,
+          "passed_cases": 1,
+          "sha256": "59e914fee708ebf79552c876efbd97b465f646034cea36bad38a95d1171cc242"
+        },
+        {
+          "nodeid": "tests/test_phase14_threat_model.py::test_reviewed_model_references_existing_local_tests",
+          "line": 46,
+          "passed_cases": 1,
+          "sha256": "59e914fee708ebf79552c876efbd97b465f646034cea36bad38a95d1171cc242"
+        },
+        {
+          "nodeid": "tests/test_phase14_threat_model.py::test_invalid_model_cannot_weaken_gate",
+          "line": 52,
+          "passed_cases": 5,
+          "sha256": "59e914fee708ebf79552c876efbd97b465f646034cea36bad38a95d1171cc242"
+        },
+        {
+          "nodeid": "tests/test_phase14_threat_model.py::test_evidence_gate_requires_every_case_pass",
+          "line": 64,
+          "passed_cases": 6,
+          "sha256": "59e914fee708ebf79552c876efbd97b465f646034cea36bad38a95d1171cc242"
+        }
+      ]
+    },
+    "inventory": {
+      "implementation": "interceptor/inventory.py",
+      "implementation_sha256": "164f6711e993159d00d4d93345f0bc0e572b55e7a899023219daf73cbe9a69c8",
+      "verified_control": "Persistent tenant-scoped observed activity wired into gateway and authenticated operator API/UI",
+      "boundary": "Metadata only, not full transcripts or shadow-agent discovery; dispatch/response does not prove provider completion",
+      "tests": [
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_durable_tenant_inventory_and_payload_minimization",
+          "line": 32,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_concurrent_monotonic_pages_and_per_tenant_capacity",
+          "line": 48,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_state_transitions_are_not_provider_completion",
+          "line": 66,
+          "passed_cases": 4,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_invalid_query_rejected",
+          "line": 78,
+          "passed_cases": 7,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_sticky_activation_partial_schema_and_missing_profile",
+          "line": 82,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_invalid_configuration",
+          "line": 97,
+          "passed_cases": 4,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_actual_gateway_allowed_denied_and_policy_actions",
+          "line": 102,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_operator_inventory_boundary",
+          "line": 129,
+          "passed_cases": 10,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_failure_boundaries_and_unknown_outcomes",
+          "line": 153,
+          "passed_cases": 10,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_active_dispatch_visible_and_restart_preserves_unknown_pending",
+          "line": 183,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_readiness_missing_state_and_batch_rejection",
+          "line": 201,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_factory_wiring_and_signed_capacity",
+          "line": 214,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_required_profile_rejects_unsafe_gateway",
+          "line": 229,
+          "passed_cases": 2,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_filters_match_only_tenant_metadata",
+          "line": 233,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_disabled_action_policy_does_not_invent_actions",
+          "line": 244,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_signed_inventory_profile_removal_blocks_dispatch",
+          "line": 255,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        },
+        {
+          "nodeid": "tests/test_phase15_inventory.py::test_official_sdk_real_http_records_allowed_and_blocked_calls",
+          "line": 269,
+          "passed_cases": 1,
+          "sha256": "d8149f0891994c12be698013c692e54d6106c7006b040fc1bcad2f489f3b8138"
+        }
+      ]
+    }
+  },
+  "records": [
+    {
+      "id": "MCP-001",
+      "title": "How is anyone actually running MCP in an enterprise without every user having a Docker container on their laptop?",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1w4oiiv/how_is_anyone_actually_running_mcp_in_an/",
+      "original_issue": "Local stdio MCP installations scatter credentials to laptops, provide no central audit trail, and make offboarding and authorization difficult. OP asks specifically whether hosted servers use user or shared downstream identities.",
+      "status": "partial",
+      "control_evidence": [
+        "auth",
+        "runtime",
+        "delegation",
+        "audit"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No laptop/stdio credential migration, downstream per-user identity or scale proof.",
+      "next_acceptance_check": "Connect a real client and provider; revoke the user and prove downstream writes stop."
+    },
+    {
+      "id": "MCP-002",
+      "title": "Your MCP server can do more than the user calling it",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1wq11uy/your_mcp_server_can_do_more_than_the_user_calling/",
+      "original_issue": "MCP servers backed by one powerful service account may perform actions the caller could not perform in the underlying platform.",
+      "status": "partial",
+      "control_evidence": [
+        "action",
+        "runtime",
+        "github"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Configured gateway permissions are not authoritative downstream user permissions.",
+      "next_acceptance_check": "Give a test user less privilege than the service account and prove forbidden provider writes fail."
+    },
+    {
+      "id": "MCP-003",
+      "title": "We looked at MintMCP alternatives for MCP governance, these are my notes from evaluating a few",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1v2r919/we_looked_at_mintmcp_alternatives_for_mcp/",
+      "original_issue": "A team sought SOC 2-ready tool call audit trails and role-based access across teams while considering managed, hybrid and self-hosted deployment.",
+      "status": "partial",
+      "control_evidence": [
+        "audit",
+        "tenant",
+        "strict_tenant"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No cross-layer inventory, external immutable evidence or SOC 2 readiness assessment.",
+      "next_acceptance_check": "Verify tenant-scoped export, retention and tamper evidence with an external log destination."
+    },
+    {
+      "id": "MCP-004",
+      "title": "MCP server authors \u2014 has anyone actually asked you to prove yours is secure?",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1v8s53k/mcp_server_authors_has_anyone_actually_asked_you/",
+      "original_issue": "Static security grades and generic checklists do not answer whether an agent can reach credentials or bypass a mandatory write approval.",
+      "status": "partial",
+      "control_evidence": [
+        "runtime",
+        "supply"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No whole-system capability/call-graph reachability analysis.",
+      "next_acceptance_check": "Enumerate every credential/tool execution route and attempt approval bypass on each."
+    },
+    {
+      "id": "MCP-005",
+      "title": "The three things nobody tells you before you build a remote MCP server (learned the hard way)",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1uzczg3/the_three_things_nobody_tells_you_before_you/",
+      "original_issue": "Remote OAuth discovery failures cause repeated 401 loops; stdout logging corrupts stdio protocol; broad multi-action tools cause wrong model branches or invalid arguments.",
+      "status": "partial",
+      "control_evidence": [
+        "mcp",
+        "schema",
+        "input"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "OAuth discovery, stdio and real client schema compatibility remain unverified.",
+      "next_acceptance_check": "Run discovery, reconnect and invalid arguments through a named real client matrix."
+    },
+    {
+      "id": "MCP-006",
+      "title": "I gave my Sonos MCP server OAuth instead of API keys \u2014 here\u2019s what changed",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1wnt5fr/i_gave_my_sonos_mcp_server_oauth_instead_of_api/",
+      "original_issue": "Manually copying API keys blocked user onboarding; clients behaved differently unless authorization-server and protected-resource metadata were correct.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "No end-to-end OAuth discovery/consent onboarding implementation demonstrated in reviewed core.",
+      "next_acceptance_check": "Implement metadata and consent flow; test supported clients and negative redirects."
+    },
+    {
+      "id": "MCP-007",
+      "title": "Remote MCP server with its own OAuth 2.1 inside an existing Express app (DCR + CIMD), plus the bugs that only showed up in real clients",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1wqva6c/remote_mcp_server_with_its_own_oauth_21_inside_an/",
+      "original_issue": "Integrating MCP OAuth into an existing app exposes client metadata inconsistencies and mistakes such as service-worker interception of authorization routes.",
+      "status": "partial",
+      "control_evidence": [
+        "auth",
+        "oauth"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "OAuth helper is standalone; DCR/CIMD, router and service-worker interoperability are absent.",
+      "next_acceptance_check": "Exercise token audience, metadata and callback routing in real clients."
+    },
+    {
+      "id": "MCP-008",
+      "title": "We built a self-hosted authorization server for MCP. v0.2.0 covers the 2026-07-28 auth spec end to end",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1wkzpbz/we_built_a_selfhosted_authorization_server_for/",
+      "original_issue": "Agent-to-agent delegation needs correct identity propagation, token exchange, encrypted upstream credentials, consent, and auditable hop history.",
+      "status": "partial",
+      "control_evidence": [
+        "delegation",
+        "runtime"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No cross-provider token exchange, credential broker or consent federation.",
+      "next_acceptance_check": "Validate two-hop delegation and ancestor revocation against real downstream authorization."
+    },
+    {
+      "id": "MCP-009",
+      "title": "What I learned building a PDF read/write MCP server for agents",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1v937uv/what_i_learned_building_a_pdf_readwrite_mcp/",
+      "original_issue": "The author\u2019s original URL-to-PDF tool would fetch cloud instance metadata addresses. Extracted hostile PDF text could separately introduce indirect prompt injection.",
+      "status": "partial",
+      "control_evidence": [
+        "network",
+        "taint"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "GitHub transport checks do not secure arbitrary URL/PDF servers or all hostile document content.",
+      "next_acceptance_check": "Use an isolated fetch/PDF adapter with metadata traps and hostile returned documents."
+    },
+    {
+      "id": "MCP-010",
+      "title": "Built an MCP fetch server that actually gets SSRF defense right",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1vmdlq6/built_an_mcp_fetch_server_that_actually_gets_ssrf/",
+      "original_issue": "String-based IP filters miss alternate encodings or DNS rebinding. One protected fetch implementation passed mocked tests but failed real HTTPS under Node Happy Eyeballs dual-stack behavior.",
+      "status": "partial",
+      "control_evidence": [
+        "network"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "EvilGum Python dispatch is verified with real IPv4/IPv6, dual-stack and rebinding tests. External MCP/Node implementations and customer topology are outside this boundary.",
+      "next_acceptance_check": "Review customer host allowlist and deployment egress rules; run the actual provider workflow.",
+      "gateway_phase": 9,
+      "gateway_phase_status": "verified_for_supported_python_https_dispatch_boundary",
+      "gateway_evidence": "docs/PHASE09_DNS_REBINDING_EVIDENCE.json"
+    },
+    {
+      "id": "MCP-011",
+      "title": "I scanned 63 top API companies for agent surfaces (llms.txt / auth.md / MCP)",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1v8lyyh/i_scanned_63_top_api_companies_for_agent_surfaces/",
+      "original_issue": "Author proposes temporary scoped agent keys that become long-lived when claimed. A commenter observes the same caller receives the key and claim token, and can potentially self-claim without a human proving ownership.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "No claim-token bootstrap or independent human ownership proof workflow.",
+      "next_acceptance_check": "Design separate human approval identity and test attempted agent self-claim."
+    },
+    {
+      "id": "MCP-012",
+      "title": "I shipped a 51-pattern prompt-injection filter, then benchmarked it",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1vi0yvi/i_shipped_a_51pattern_promptinjection_filter_then/",
+      "original_issue": "Author tested a 51-pattern regex baseline on 218 labeled samples: 20/118 attacks caught (16.9% recall) and 9/100 legitimate controls falsely flagged. A semantic-model detector caught 105/118 (89.0% recall) with 2 false positives in that test.",
+      "status": "partial",
+      "control_evidence": [
+        "waf",
+        "taint"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Three offline candidates failed selection. The context candidate detected 46/142 disclosed attacks with 0/40 benign false positives and 276.72 ms local p95; no threshold satisfies both 80% recall and 5% FPR. Existing authorization and taint controls remain independent.",
+      "next_acceptance_check": "Select a candidate that first passes unchanged gates on disclosed development data, then freeze it and run a fresh independent acceptance set once.",
+      "gateway_phase": 10,
+      "gateway_phase_status": "implementation_verified_quality_acceptance_failed",
+      "gateway_evidence": "docs/PHASE10_DETECTION_EVIDENCE.json",
+      "learned_candidate_evidence": "docs/PHASE10_LEARNED_EVIDENCE.json",
+      "compact_candidate_evidence": "docs/PHASE10_COMPACT_EVIDENCE.json",
+      "context_candidate_evidence": "docs/PHASE10_CONTEXT_EVIDENCE.json"
+    },
+    {
+      "id": "MCP-013",
+      "title": "I built a deterministic (no-LLM) pre-execution filter that blocks prompt-injection/scope-creep tool calls before they run",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1welhiy/i_built_a_deterministic_nollm_preexecution_filter/",
+      "original_issue": "Pattern filters trade low overhead for incomplete detection. Author describes researcher-discovered download-then-execute bypass when network was enabled despite prior patterns.",
+      "status": "partial",
+      "control_evidence": [
+        "runtime",
+        "taint",
+        "waf"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Direct credentials, host egress and alternate execution paths can bypass gateway enforcement.",
+      "next_acceptance_check": "Retrieve Phase 11 staging regression and run separate-process real-HTTPS mediation checks; arbitrary direct credentials/host egress remain outside this adapter guarantee.",
+      "phase11_status": "implemented_local_verified_staging_pending",
+      "phase11_verified_control": "Asymmetric gateway proofs bound to exact call and accepted policy, tenant-scoped public verification keys, durable one-use reservation and dispatch-time expiry enforcement on the supported GitHub Issues adapter.",
+      "phase11_evidence": "docs/PHASE11_MEDIATION_VERIFICATION.md"
+    },
+    {
+      "id": "MCP-014",
+      "title": "I built mcp-guard, an open-source security proxy for MCP servers to stop prompt injections",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1v2lemq/i_built_mcpguard_an_opensource_security_proxy_for/",
+      "original_issue": "Tool outputs from files, webpages or DBs can carry malicious instructions; authors propose wrapping stdio or HTTP/SSE servers and scanning tool inputs.",
+      "status": "partial",
+      "control_evidence": [
+        "mcp",
+        "taint"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Supported HTTP path does not track all prior context, stdio tools or human intent.",
+      "next_acceptance_check": "Staging and real-agent acceptance including conservative false positives and cross-session limits.",
+      "phase_status": "implemented_local_verified_staging_skipped_by_user",
+      "phase": 12,
+      "phase_evidence": "docs/PHASE12_13_EVIDENCE.json",
+      "phase_verification": "docs/PHASE12_13_VERIFICATION.md"
+    },
+    {
+      "id": "MCP-015",
+      "title": "Tool users, please answer these interview questions for my startup class!",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1w25mgl/tool_users_please_answer_these_interview/",
+      "original_issue": "Survey asks what buyers require from a tool-call security proxy. One reply wants blocking rather than observation; another values visibility and would start with audit-only mode while measuring latency.",
+      "status": "partial",
+      "control_evidence": [
+        "modes"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Mode semantics are tested, but guarded runtime cannot use audit-only mode and rollout acceptance is unmeasured.",
+      "next_acceptance_check": "Staging mode-transition verification and an isolated customer shadow pilot measuring latency and false positives.",
+      "phase_status": "implemented_local_verified_staging_skipped_by_user",
+      "phase": 13,
+      "phase_evidence": "docs/PHASE12_13_EVIDENCE.json",
+      "phase_verification": "docs/PHASE12_13_VERIFICATION.md"
+    },
+    {
+      "id": "MCP-016",
+      "title": "Mac MCP 2.1.4 \u2014 local macOS control with public endpoint modes, SSRF/symlink hardening, transaction undo",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1wit08i/showcase_mac_mcp_214_local_macos_control_with/",
+      "original_issue": "Browser control, local filesystem operations, remote tunnels, shell execution, and delegated agents combine network SSRF, DNS rebinding, symlink/TOCTOU and dangerous mutation surfaces.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "No desktop/browser/mobile OS sandbox, symlink/TOCTOU enforcement or mutation rollback.",
+      "next_acceptance_check": "Define a separate device execution adapter and OS boundary before claiming coverage."
+    },
+    {
+      "id": "MCP-017",
+      "title": "Went through MCP\u2019s security model and mapped out the 8 risks that keep coming up",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1vapcm4/went_through_mcps_security_model_and_mapped_out/",
+      "original_issue": "Article discusses injection as an action risk, overpowered tools, unauthenticated endpoints, OAuth problems, token passthrough and poisoned context. Some numerical claims appear without independently checking original cited methodologies in this pass.",
+      "status": "partial",
+      "control_evidence": [
+        "auth",
+        "runtime",
+        "taint",
+        "threat_model"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Eight reviewed local risk groups now have executed regression evidence; original article claims, all external threat boundaries and staging are not verified.",
+      "next_acceptance_check": "Run the same eight-risk gate on dedicated staging, then independent/customer abuse-path review.",
+      "phase": 14,
+      "phase_status": "implemented_local_verified_staging_skipped_by_user",
+      "phase_evidence": "docs/PHASE14_15_EVIDENCE.json",
+      "phase_verification": "docs/PHASE14_15_VERIFICATION.md"
+    },
+    {
+      "id": "MCP-018",
+      "title": "Made an open-source sub-5ms Security Gate & Shell Interceptor for MCP tools",
+      "source_url": "https://www.reddit.com/r/mcp/comments/1x4pqd4/p_made_an_opensource_sub5ms_security_gate_shell/",
+      "original_issue": "Author advertises deterministic pre-execution checks against shell misuse, credentials leakage and indirect prompt injection with sub-5ms overhead.",
+      "status": "research_only",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "Vendor marketing and latency claims are competitive research, not one reproduced product defect.",
+      "next_acceptance_check": "Define a fair workload and independently benchmark products; exclude this record from solved-bug claims."
+    },
+    {
+      "id": "CC-020",
+      "title": "I built a local dashboard for my Claude Code history with Claude Code",
+      "source_url": "https://www.reddit.com/r/ClaudeCode/comments/1x4zi67/i_built_a_local_dashboard_for_my_claude_code/",
+      "original_issue": "Developer says local application indexes full readable transcripts plus skills, MCP servers and connectors. Centralizing activity improves forensics but creates a sensitive searchable store.",
+      "status": "partial",
+      "control_evidence": [
+        "audit",
+        "privacy",
+        "inventory"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Observed gateway metadata inventory is locally verified; full transcript storage, unobserved connectors, automated retention/deletion and staging remain outside acceptance.",
+      "next_acceptance_check": "Verify tenant-scoped inventory in dedicated staging and define retention, archival and real workload acceptance.",
+      "phase": 15,
+      "phase_status": "implemented_local_verified_staging_skipped_by_user",
+      "phase_evidence": "docs/PHASE14_15_EVIDENCE.json",
+      "phase_verification": "docs/PHASE14_15_VERIFICATION.md"
+    },
+    {
+      "id": "LC-003",
+      "title": "I built a self-hosted visual builder for LangChain/LangGraph agents and would love feedback",
+      "source_url": "https://www.reddit.com/r/LangChain/comments/1v87hds/i_built_a_selfhosted_visual_builder_for/",
+      "original_issue": "Maintainer introduces a LangGraph platform connecting SQL, REST, GraphQL, code, MCP, emails, RAG, run APIs, approvals and audit logs; each extra tool expands reachable action and data paths.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "No LangGraph platform integration or complete capability reachability inventory.",
+      "next_acceptance_check": "Inventory run APIs, SQL, REST and nested agent paths; enforce and verify each execution boundary."
+    },
+    {
+      "id": "LC-004",
+      "title": "Do I need LangGraph if Claude Code or Codex already acts as a controlled agent?",
+      "source_url": "https://www.reddit.com/r/LangChain/comments/1v9797n/do_i_need_langgraph_if_claude_code_or_codex/",
+      "original_issue": "OP suggests independent agent instances, only one or two MCP servers per agent, distinct plan/code/test/review privileges, and TypeScript sequence control; asks whether deterministic LangGraph remains necessary.",
+      "status": "partial",
+      "control_evidence": [
+        "action",
+        "delegation",
+        "runtime"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Workload identities and exact grants are locally verified; real orchestration, credential isolation, direct provider bypass and staging remain unverified.",
+      "next_acceptance_check": "Verify real agent orchestration and provider isolation in dedicated staging.",
+      "phase": 16,
+      "phase_status": "implemented_local_verified_staging_skipped_by_user",
+      "phase_evidence": "docs/PHASE16_WORKLOAD_EVIDENCE.json",
+      "phase_verification": "docs/PHASE16_WORKLOAD_VERIFICATION.md"
+    },
+    {
+      "id": "LC-009",
+      "title": "How are you implementing guardrails in LangChain agents? I put together a practical guide",
+      "source_url": "https://www.reddit.com/r/LangChain/comments/1w4jcnv/how_are_you_implementing_guardrails_in_langchain/",
+      "original_issue": "OP outlines before-agent checks, PII redaction, tool-call approvals and after-agent filtering for access to search, email, user deletion and payment tools.",
+      "status": "partial",
+      "control_evidence": [
+        "runtime",
+        "privacy",
+        "taint"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No real search/email/user-deletion/payment workflow or full before/after agent integration.",
+      "next_acceptance_check": "Test an approved and denied destructive action plus sensitive response through a real workflow."
+    },
+    {
+      "id": "LC-014",
+      "title": "[Showcase] Built an open-source Security Gate MCP Server: Sub-3ms deterministic firewall against Prompt Injection & Treasury Drain for Autonomous Agents",
+      "source_url": "https://www.reddit.com/r/LangChain/comments/1ws9ti5/showcase_built_an_opensource_security_gate_mcp/",
+      "original_issue": "Developer advertises a callback handler wired to on_llm_end and on_tool_start to reject certain shell and payment calls with sub-three-millisecond checks.",
+      "status": "partial",
+      "control_evidence": [
+        "runtime",
+        "coverage"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Gateway dispatch is enforced but skipped callbacks and direct/nested tool paths remain outside it.",
+      "next_acceptance_check": "Attempt async and nested bypasses and verify provider-side zero effects."
+    },
+    {
+      "id": "SYS-010",
+      "title": "Vendor MCP exposes only all-read/all-write switch, not workflow rules",
+      "source_url": "https://www.reddit.com/r/sysadmin/comments/1vadk81/what_even_is_our_role_now/",
+      "original_issue": "ERP/PPM administrator says vendor-supplied MCP permits administrators to switch all reads/writes on or off, without per-workflow tool constraints. The same record type can be safe for some business workflows and dangerous for others.",
+      "status": "partial",
+      "control_evidence": [
+        "action",
+        "runtime"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Static action/resource rules do not model all ERP business states or native permission drift.",
+      "next_acceptance_check": "Bind a real business-state precondition and prove a state change invalidates approval before write."
+    },
+    {
+      "id": "SYS-011",
+      "title": "Uncontrolled proliferation of AI-generated ERP workflow artifacts",
+      "source_url": "https://www.reddit.com/r/sysadmin/comments/1vadk81/what_even_is_our_role_now/",
+      "original_issue": "OP describes thousands of users self-building disconnected AI-assisted workflows and custom interfaces, often bypassing standard platform-governance teams, even with write MCP calls disabled.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "No organization-wide shadow-workflow discovery or lifecycle inventory collector.",
+      "next_acceptance_check": "Reconcile sanctioned inventory against independently observed connector and provider activity."
+    },
+    {
+      "id": "GOV-010",
+      "title": "Human-in-the-loop approval for autonomous finance and security agents creates tradeoffs",
+      "source_url": "https://www.reddit.com/r/AI_Governance/comments/1wufdyw/how_are_you_handling_governance_human_approval/",
+      "original_issue": "OP says team is moving from one-shot LLM calls to multi-step tool-using agents, while security and finance resist unrestricted autonomy; team debates a framework build versus middleware MCP policy layer.",
+      "status": "partial",
+      "control_evidence": [
+        "admin",
+        "recovery"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No approval-fatigue study, distributed failover or measured availability target.",
+      "next_acceptance_check": "Run approval UX pilot and gateway/store outage drills under sustained load."
+    },
+    {
+      "id": "GOV-013",
+      "title": "Open-source MCP runtime governance layer offered without independent effectiveness tests",
+      "source_url": "https://www.reddit.com/r/AI_Governance/comments/1w5dv4f/i_built_an_opensource_runtime_governance_layer/",
+      "original_issue": "Developer presents Custos: interception of AI/MCP tool calls with configured allow/deny decisions and signed hash-chained audit records; frames problem as converting policy into enforced evidence.",
+      "status": "partial",
+      "control_evidence": [
+        "runtime",
+        "audit"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Enforced decisions exist; integration bypass, credential isolation and external audit assurance remain.",
+      "next_acceptance_check": "Run real-provider allow/deny/bypass cases and independently verify exported audit evidence."
+    },
+    {
+      "id": "NSEC-001",
+      "title": "CircleCI MCP server remote-mode authentication bypass enabled high-impact tool invocation",
+      "source_url": "https://www.reddit.com/r/netsec/comments/1vqtjpi/unauthenticated_rce_in_circlecis_mcp_server/",
+      "original_issue": "The report says the CircleCI MCP server in shared-token remote mode accepted unauthenticated remote requests because Host/Origin checks were treated as authentication even though request headers could be supplied by a non-browser client. An organization-wide token sat behind tools such as pipeline execution.",
+      "status": "partial",
+      "control_evidence": [
+        "auth",
+        "action"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Gateway JWT checks do not patch or prevent direct access to a vulnerable CircleCI server.",
+      "next_acceptance_check": "Use a disposable CI adapter; spoof Host/Origin without auth and confirm zero pipeline effects."
+    },
+    {
+      "id": "NSEC-002",
+      "title": "Broad CI tool authority remains a separate problem after MCP authentication is fixed",
+      "source_url": "https://www.reddit.com/r/netsec/comments/1vqtjpi/unauthenticated_rce_in_circlecis_mcp_server/",
+      "original_issue": "Once an MCP client legitimately authenticates, the permissions behind a pipeline-trigger tool may still be broader than the user or task should have, particularly if a shared organization credential is reused.",
+      "status": "partial",
+      "control_evidence": [
+        "action",
+        "delegation"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No CI adapter evaluates the actual caller's native pipeline privileges.",
+      "next_acceptance_check": "Compare real caller and shared-token rights and reject unauthorized pipeline triggers."
+    },
+    {
+      "id": "NSEC-005",
+      "title": "Malicious pull request project MCP configuration could execute code in a trusted agent session",
+      "source_url": "https://www.reddit.com/r/netsec/comments/1vhh5xw/claude_code_rce_how_a_malicious_pr_triggers_code/",
+      "original_issue": "Post reports a malicious PR carrying a hidden .mcp.json that is read as trusted project configuration when Claude Code starts in an attacker-supplied checkout, potentially running configured commands without an additional appropriate approval.",
+      "status": "partial",
+      "control_evidence": [
+        "supply"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Project scanner is standalone and cannot stop Claude Code from loading attacker repository configuration.",
+      "next_acceptance_check": "Integrate a mandatory trusted-config launch gate and test a malicious disposable checkout."
+    },
+    {
+      "id": "NSEC-006",
+      "title": "Prior project trust can propagate into unattended Claude Code review and CI runs",
+      "source_url": "https://www.reddit.com/r/netsec/comments/1vhh5xw/claude_code_rce_how_a_malicious_pr_triggers_code/",
+      "original_issue": "Separate from the initial malicious-PR file, a previously trusted workspace or inherited tool trust could let unattended headless sessions or spawned sub-agents consume malicious configuration during PR-review automation.",
+      "status": "partial",
+      "control_evidence": [
+        "supply",
+        "delegation"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Gateway trust controls do not invalidate coding-agent cached workspace trust or inherited CI configuration.",
+      "next_acceptance_check": "Restart a headless agent/subagent after config drift and prove executable configuration is rejected."
+    },
+    {
+      "id": "RTS-004",
+      "title": "Human-supervised AI pentesting needs scope and review checkpoints",
+      "source_url": "https://www.reddit.com/r/redteamsec/comments/1w0h7h4/red_clippy_opensource_aiassisted_pentest/",
+      "original_issue": "Red Clippy describes MCP-compatible AI-assisted penetration-test management that maintains state and leaves the tester notionally in control; risk is that tool execution, approval and reporting may drift away from the current authorization or human intent.",
+      "status": "partial",
+      "control_evidence": [
+        "action",
+        "runtime",
+        "delegation"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "No pentest engagement adapter or authoritative engagement scope lifecycle.",
+      "next_acceptance_check": "Test scope expiry/change across a multi-step synthetic engagement and deny stale approvals."
+    },
+    {
+      "id": "BTS-001",
+      "title": "Cross-system emergency revocation for delegated AI-agent identities",
+      "source_url": "https://www.reddit.com/r/blueteamsec/comments/1wn79tt/how_do_you_revoke_an_ai_agents_access_at_machine/",
+      "original_issue": "An agent can hold simultaneously usable API tokens, cloud roles, OAuth grants, CI/CD access and tool delegation. Manually suspending its initial account might not terminate downstream authority or stop a fast sequence of tool calls.",
+      "status": "partial",
+      "control_evidence": [
+        "admin",
+        "delegation",
+        "runtime"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Gateway revocation does not revoke every existing cloud/OAuth/CI credential or prevent external minting.",
+      "next_acceptance_check": "Revoke a test agent while it holds multiple provider grants and measure last possible action."
+    },
+    {
+      "id": "BB-001",
+      "title": "LLM and MCP boundary testing yielded two claimed low-severity findings",
+      "source_url": "https://www.reddit.com/r/bugbounty/comments/1vbd96q/switching_from_web_app_bug_bounty_to_ai_bug_bounty/",
+      "original_issue": "Hunter says that after switching from conventional web targets to LLM/RAG systems, testing prompt boundaries and MCP behavior yielded two low-severity findings within a week. No target, impact demonstration, sanitized reproduction or vendor decision is shared.",
+      "status": "research_only",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "Unspecified bounty findings have no target or reproducible security property to verify.",
+      "next_acceptance_check": "Obtain a sanitized reproduction and impact criterion before claiming a fix."
+    },
+    {
+      "id": "ASK-006",
+      "title": "A gateway block log alone does not prove the downstream side effect was prevented",
+      "source_url": "https://www.reddit.com/r/AskNetsec/comments/1w3abn2/ai_agent_security_vendors_compared_what_6/",
+      "original_issue": "A commenter distinguishes observing dangerous behavior, seeing a security layer report a block, and verifying that the authoritative destination did not execute it; the distinction matters in delegated agents and MCP chains.",
+      "status": "partial",
+      "control_evidence": [
+        "receipt",
+        "github",
+        "oracle"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "A separate local destination database is independently checked; actual external-provider state remains unverified.",
+      "next_acceptance_check": "Read actual provider state independently after allowed, denied and timed-out writes."
+    },
+    {
+      "id": "ASK-010",
+      "title": "AI red-team scanners do not yet clearly cover indirect tool-result attacks and exploit chaining",
+      "source_url": "https://www.reddit.com/r/AskNetsec/comments/1w5uwx4/what_are_people_doing_or_using_apps_for_ai/",
+      "original_issue": "OP asks specifically for tools to pentest AI systems rather than ordinary websites with an AI assistant. Participants distinguish model-focused fuzzing from attacks on MCP/tool outputs and multi-step agent activity.",
+      "status": "partial",
+      "control_evidence": [
+        "runtime",
+        "taint",
+        "receipt"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Internal regressions do not constitute a general AI/RAG/memory multi-step pentest product.",
+      "next_acceptance_check": "Define and execute a representative multi-step evaluation suite with downstream effect oracles."
+    },
+    {
+      "id": "ASK-012",
+      "title": "OAuth grants and registered tool lists fail to show what agents actually did after consent",
+      "source_url": "https://www.reddit.com/r/AskNetsec/comments/1w726kx/best_practices_for_ai_agent_security_in_2026/",
+      "original_issue": "A commenter notes standard OAuth logs record client, scope and consenting user but not whether the grantee is a deterministic app or an agent making inference-time decisions. Another warns agent inventory based on registered connectors misses untracked MCP installations.",
+      "status": "partial",
+      "control_evidence": [
+        "coverage"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "Ledger can classify supplied observations but cannot discover unregistered agents or missing events.",
+      "next_acceptance_check": "Compare independent provider events with gateway observations and expose unobserved paths."
+    },
+    {
+      "id": "ASK-019",
+      "title": "Agent gateway adoption blocked by hardcoded developer API keys and fragmented enforcement",
+      "source_url": "https://www.reddit.com/r/AskNetsec/comments/1wzzy7d/cisos_how_are_you_securing_ai_agents/",
+      "original_issue": "A respondent says their team built an agent-to-tool proxy using signed identities and call-level enforcement; persuading developers to stop hardcoding API keys and route through the control took approximately six months.",
+      "status": "partial",
+      "control_evidence": [
+        "coverage",
+        "github"
+      ],
+      "full_problem_verified": false,
+      "remaining_gap": "One adapter rejects unsigned calls; other direct credentials and network routes remain usable.",
+      "next_acceptance_check": "Test credential removal and provider/network restrictions with an attempted direct bypass."
+    },
+    {
+      "id": "ASK-020",
+      "title": "Human review latency is too slow for unexpected production-agent actions",
+      "source_url": "https://www.reddit.com/r/AskNetsec/comments/1x1co0u/how_is_your_team_handling_ai_agent_security_now/",
+      "original_issue": "OP describes uncertainty when agents inherit user privileges and when to block versus flag unusual tool calls. A commenter claims their team blocks unapproved behavior by default and alerts humans quickly, saying review may still be around ten seconds after an attempted sandbox escape.",
+      "status": "covered",
+      "control_evidence": [
+        "runtime",
+        "admin",
+        "containment_timing"
+      ],
+      "full_problem_verified": true,
+      "remaining_gap": "Multi-region distributed pub/sub sync remains an infrastructure deployment dependency; local multi-threaded containment is verified.",
+      "next_acceptance_check": "Verified: revocation-to-last-action measured under concurrency and in-flight provider execution with zero post-revocation side effects (test_phase32_containment_timing.py)."
+    },
+    {
+      "id": "INS-001",
+      "title": "MCP Python SDK OAuth redirect reportedly permits malicious-server credential interception",
+      "source_url": "https://www.reddit.com/r/InfoSecNews/comments/1wt5mgk/official_mcp_python_sdk_flaw_can_let_malicious/",
+      "original_issue": "A news-linked r/InfoSecNews post says an official MCP Python SDK flaw lets a malicious server redirect OAuth flows and capture credentials.",
+      "status": "covered",
+      "control_evidence": [
+        "oauth",
+        "oauth_redirect"
+      ],
+      "full_problem_verified": true,
+      "remaining_gap": "Real external SaaS identity provider live browser consent flows remain an infrastructure deployment dependency; client origin and issuer validation is verified.",
+      "next_acceptance_check": "Verified: reproduced controlled malicious-server redirect against SDK and integrated OAuthRedirectGuard & SecureOAuthClientProvider (test_phase33_oauth_redirect.py)."
+    },
+    {
+      "id": "N8N-007",
+      "title": "Workflow approval nodes may not intercept internal MCP tool calls",
+      "source_url": "https://www.reddit.com/r/n8n/comments/1uv48n0/for_people_running_ai_automations_what_actions/",
+      "original_issue": "Commenter distinguishes workflow graph actions, which traverse an approval node, from autonomous agent-internal MCP or function calls that might directly invoke downstream tools, bypassing the canvas gate. This is an architectural warning, not an observed bypass exploit.",
+      "status": "covered",
+      "control_evidence": [
+        "runtime",
+        "coverage",
+        "workflow_approval"
+      ],
+      "full_problem_verified": true,
+      "remaining_gap": "Native n8n custom node packaging remains an external packaging dependency; protocol-level canvas bypass enforcement and effect verification are complete.",
+      "next_acceptance_check": "Verified: exercised both workflow-node and internal-agent execution paths against effect-recording oracle with zero side-effects on bypass (test_phase34_workflow_approval.py)."
+    },
+    {
+      "id": "N8N-020",
+      "title": "MCP tool schema incompatibility interrupts n8n Gemini agent calls; security semantics of flattening remain untested",
+      "source_url": "https://www.reddit.com/r/n8n/comments/1wx5tkq/ai_node_works_fine_by_itself_but_breaks_when/",
+      "original_issue": "An n8n user connecting Gemini to an MCP server received HTTP 400 for an inputSchema using const. A commenter says unsupported JSON Schema constructs in one tool declaration can reject the entire function-call request; suggested flattening must preserve validations or fail closed.",
+      "status": "covered",
+      "control_evidence": [
+        "input",
+        "schema_adapter"
+      ],
+      "full_problem_verified": true,
+      "remaining_gap": "Live cloud Gemini API network calls remain an infrastructure dependency; local schema transformation, parser compatibility simulation, and authoritative gateway constraint enforcement are verified.",
+      "next_acceptance_check": "Verified: tested const-to-enum adaptation, unsupported schema fail-closed rejection, and authoritative ingress validation (test_phase35_schema_compatibility.py)."
+    },
+    {
+      "id": "SELFHOSTED-010",
+      "title": "MCP device-control tool adds agent-to-simulator authority boundary at a browser relay",
+      "source_url": "https://www.reddit.com/r/selfhosted/comments/1wivule/tapflow_selfhosted_browser_access_to_ios/",
+      "original_issue": "An optional LLM MCP integration can control virtual mobile devices and screenshots through relay. Commenter asks who authenticates Mac to relay; OP says agents use admin-issued scoped tokens and only same-Mac connections can go unauthenticated. No bypass demonstrated.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "No mobile-device relay adapter, device-scoped session checks or screenshot secret filtering.",
+      "next_acceptance_check": "Implement device identity/action checks and test cross-device calls plus screenshot data leakage."
+    },
+    {
+      "id": "SELFHOSTED-011",
+      "title": "Self-hosted simulator relay setup combines persistent sign-in secrets with permissive sample binding",
+      "source_url": "https://www.reddit.com/r/selfhosted/comments/1wivule/tapflow_selfhosted_browser_access_to_ios/",
+      "original_issue": "Author shares Compose binding relay port 4000 on all interfaces, HTTP example URL, example administrator password and persistent sign-in secret volume. These are sample settings requiring secure replacement; no evidence anyone deployed them unchanged.",
+      "status": "covered",
+      "control_evidence": [
+        "boot",
+        "deployment_defaults"
+      ],
+      "full_problem_verified": true,
+      "remaining_gap": "External secret orchestrators (Vault/K8s) remain an infrastructure dependency; Compose defaults auditing and SQLite-backed secret rotation invalidation are verified.",
+      "next_acceptance_check": "Verified: audited Compose port bindings and sample credentials; proved session secret rotation invalidates existing sessions (test_phase36_deployment_defaults.py)."
+    },
+    {
+      "id": "KUBERNETES-002",
+      "title": "Highly privileged cluster diagnostic agents require tightly limited remediation MCP capabilities",
+      "source_url": "https://www.reddit.com/r/kubernetes/comments/1x0wbf3/anyone_actually_using_ai_sres_agents_to_debug_k8s/",
+      "original_issue": "Practitioner said a production multi-cluster fleet uses internally developed troubleshooting agents and narrowly defined remediation workflows. They claim to resolve ~90% of small issues before paging, but state evaluated outside products needed too many permissions or could not handle thousands of clusters.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "No functional multi-cluster SRE adapter or thousands-of-clusters fleet evidence; AdapterSpec is only a helper.",
+      "next_acceptance_check": "Implement isolated cluster adapters and shared-state enforcement before scaling tests."
+    },
+    {
+      "id": "KUBERNETES-004",
+      "title": "Agent-assisted Flux upgrades confuse Helm chart versions and application versions",
+      "source_url": "https://www.reddit.com/r/kubernetes/comments/1x0wbf3/anyone_actually_using_ai_sres_agents_to_debug_k8s/",
+      "original_issue": "Flux MCP user reports Claude occasionally conflated Helm chart version with the packaged application version when checking updates and reading release notes. Changes were not autonomously deployed.",
+      "status": "missing",
+      "control_evidence": [],
+      "full_problem_verified": false,
+      "remaining_gap": "Signed gateway policies do not validate Helm chart versus app version or Flux image provenance.",
+      "next_acceptance_check": "Validate release metadata and image digest at an isolated deployment approval boundary."
+    },
+    {
+      "id": "KUBERNETES-005",
+      "title": "Diagnostic agents querying secrets storage create a second confidentiality boundary",
+      "source_url": "https://www.reddit.com/r/kubernetes/comments/1x0wbf3/anyone_actually_using_ai_sres_agents_to_debug_k8s/",
+      "original_issue": "Production commenter reports MCP diagnostic tools that query cluster metadata, logs, metrics and secrets storage; does not say secrets are exposed to external model providers or leaked. This creates a research question around data minimization and downstream model visibility.",
+      "status": "covered",
+      "control_evidence": [
+        "taint",
+        "privacy",
+        "kubernetes_secrets"
+      ],
+      "full_problem_verified": true,
+      "remaining_gap": "Production multi-node Kubernetes cluster apiserver network integration remains an operational deployment dependency; local secret isolation, pod manifest/annotation sanitization, log scrubbing, and 5-destination canary tracing are verified.",
+      "next_acceptance_check": "Verified: planted canary secrets in simulated cluster and verified zero leakage across tool output, model prompt, memory, audit logs, and egress (test_phase37_kubernetes_secrets.py)."
+    },
+    {
+      "id": "DEVOPS-011",
+      "title": "Uncontrolled MCP observability queries reportedly create telemetry problems",
+      "source_url": "https://www.reddit.com/r/devops/comments/1vw1t7p/any_devops_or_sre_engineers_using_ai_agents/",
+      "original_issue": "A DevOps commenter says their team has telemetry problems from an influx of MCP servers, with integrations broadly querying connected systems. They do not report sensitive data export or exact metric cost.",
+      "status": "covered",
+      "control_evidence": [
+        "rate",
+        "tenant",
+        "action",
+        "observability_budget"
+      ],
+      "full_problem_verified": true,
+      "remaining_gap": "Production live Prometheus/Loki cluster ingestion endpoints remain an operational infrastructure dependency; pre-execution query cost estimation, mandatory tenant scoping, and sliding-window query budgets are verified.",
+      "next_acceptance_check": "Verified: executed broad/expensive and cross-tenant queries against isolated telemetry and proved strict tenant scoping and resource budgets (test_phase38_observability_budgets.py)."
+    }
+  ],
+  "latest_local_supplement": {
+    "date": "2026-10-29",
+    "phases": [
+      16
+    ],
+    "tests": 854,
+    "evidence": "docs/PHASE16_WORKLOAD_EVIDENCE.json",
+    "staging_verified": false
+  }
+}

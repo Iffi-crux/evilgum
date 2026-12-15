@@ -1,0 +1,14 @@
+# Weekly update PRs for pinned dependencies (each PR runs the full CI gate).
+# Python requirements are hash-locked; Dependabot updates the pins and hashes.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+  - package-ecosystem: docker
+    directory: /
+    schedule: {interval: weekly}
+  - package-ecosystem: pip
+    directory: /
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 5

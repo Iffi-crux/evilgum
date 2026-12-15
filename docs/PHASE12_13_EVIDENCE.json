@@ -1,0 +1,69 @@
+{
+  "date": "2026-10-29",
+  "phases": [
+    12,
+    13
+  ],
+  "status": "implemented_local_verified_staging_skipped_by_user",
+  "reports": {
+    "phase12_initial_full": {
+      "tests": 696,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "seconds": 92.264,
+      "timestamp": "2026-10-29T00:27:12.999621+05:00",
+      "sha256": "aa099497abffa734a84ad2d909cc8291828e34e6ad1461e08c1ce70de952027e",
+      "path": ".staging-work\\phase12-local-results.xml"
+    },
+    "focused_final": {
+      "tests": 64,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "seconds": 14.461,
+      "timestamp": "2026-10-29T00:34:53.870679+05:00",
+      "sha256": "0d8453e2d79011b334815081c65c66cff9d89a69809b5378693b230d487cedd8",
+      "path": ".staging-work\\phase12-13-focused-results.xml"
+    },
+    "full_final": {
+      "tests": 738,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "seconds": 99.756,
+      "timestamp": "2026-10-29T00:35:21.425892+05:00",
+      "sha256": "7a8965e37748130baea21d759fcba89b550787bdc755b48fe6fc929fa3d2d0e3",
+      "path": ".staging-work\\phase13-local-results.xml"
+    }
+  },
+  "focused_counts": {
+    "phase12": 25,
+    "phase13": 39
+  },
+  "official_mcp_sdk_real_loopback_passed": true,
+  "staging_run": false,
+  "aws_calls": false,
+  "production_deployed": false,
+  "other_products_accessed_or_modified": false,
+  "public_release": false,
+  "full_atlas_problems_verified": false,
+  "source_sha256": {
+    "interceptor/output_provenance.py": "0d12ef5e8a483b6049baf0a24ff4919cc410ef445f8c24708a8134d9e6f678c0",
+    "interceptor/mode_policy.py": "044f7d47544620047c91ff926c003dfa58bf2b9630825c1f1549488c550c75fc",
+    "interceptor/proxy.py": "eb7654b7f3aa9ed861cb8cc6111e8408a624c44d17f3f1bb59fa9bb57a18d5ae",
+    "interceptor/app.py": "c5ec6ef2acb310157a8af6625fdc632c4dbe7179f146694ff96700f28f71e519",
+    "tests/conftest.py": "88c21f76d2be4ec973bd4a5259cacf50af0385014eb28a4bf216a1725fa657ec",
+    "tests/test_phase12_output_provenance.py": "1c53eb283edfd7497d043c7fe974b71746599fbf9d6569e27ca045dfd15c2397",
+    "tests/test_phase13_mode_policy.py": "6ea8ec3dad890f4d30b81c34f29c035ef96ad1eb44db5c46c2b0cdf3122fe0bb",
+    "release/environment.example": "224bd91fcbc23b96604e40b9cc8025b5d395a20bcd44391bc6d6b58524cb4c30"
+  },
+  "verification": "docs/PHASE12_13_VERIFICATION.md",
+  "runbook": "docs/PHASE12_13_RUNBOOK.md",
+  "limitations": [
+    "Conservative output taint blocks legitimate follow-up sinks too; no declassification or cross-session tracking",
+    "No real customer agent/provider or staging acceptance",
+    "Mode transition requires drain/restart; no distributed live-switch guarantee",
+    "Phase 10 detection acceptance still fails; Phase 11 staging remains unverified"
+  ]
+}

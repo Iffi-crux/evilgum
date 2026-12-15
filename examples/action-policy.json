@@ -1,0 +1,32 @@
+{
+  "enabled": true,
+  "version": "example-2026-10-17",
+  "bindings": {
+    "github": {
+      "action_path": "operation",
+      "resources": {
+        "owner": "repository.owner",
+        "repo": "repository.name"
+      }
+    }
+  },
+  "rules": [
+    {
+      "effect": "deny",
+      "tenant": "acme",
+      "agent": "release-agent",
+      "tool": "github",
+      "actions": ["repository.delete"],
+      "resources": [{"owner": "*", "repo": "*"}]
+    },
+    {
+      "effect": "allow",
+      "tenant": "acme",
+      "agent": "release-agent",
+      "tool": "github",
+      "actions": ["issues.read", "issues.create"],
+      "resources": [{"owner": "faseel", "repo": "evilgum-*"}]
+    }
+  ]
+}
+

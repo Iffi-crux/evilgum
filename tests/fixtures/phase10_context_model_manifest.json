@@ -1,0 +1,15 @@
+{
+  "model": "patronus-studio/wolf-defender-prompt-injection-small",
+  "revision": "a6b3bb2697cb69cca88f866e45c0f33f1d2793bc",
+  "license": "Apache-2.0",
+  "format": "ONNX INT8 linear weights with INT4 embeddings",
+  "files": {
+    "model.onnx": "a6c77496152e458c072e4787f872192af0449a427359d1afbfa1d4d6b116a305",
+    "tokenizer.json": "7e426c3929b44e6ab4c931770b5f22b913280633f5a1c67c81e9ad64decef55c",
+    "tokenizer_config.json": "14b147f2a4f939d9b12ab36e9633917040dd948fa78ce283b03402e4cf2c9cba",
+    "config.json": "b5bfba7b100b4b1aa361e8160e5593695164d81ca09b47f3b26561332b520218",
+    "quantization_manifest.json": "66711525cad76d1a6ea3ca118ad17b3fc8aab9d8d0dda9f2011430296afb19f6",
+    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "README.md": "82a55462348d165745dc1a4d70b7473c647e08fbb0e28e40386e84f66d3f2f01"
+  }
+}

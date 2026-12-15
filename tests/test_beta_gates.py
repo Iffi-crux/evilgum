@@ -18,25 +18,36 @@ def test_direct_unpinned_call_never_reaches_upstream(build):
     assert not upstream.called
 
 def test_pin_requires_observation_and_drift_stays_quarantined(build):
-    upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL]}})
+    sent = []
+    def respond(message):
+        sent.append(message["method"])
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"tools": [TOOL]}}
+    upstream = FakeUpstream(respond)
     app, deps, upstream, priv = build(roles={"agent-1": ["read_file"]}, upstream=upstream,
                                     schema_locks={"read_file": compute_hash(TOOL)})
     with TestClient(app) as client:
-        assert post(client, priv, CALL).json()["error"]["code"] == -32002
-        assert not upstream.called
+        # Unobserved pin (e.g. after a restart): the gateway re-observes the
+        # live upstream definition before the first call is forwarded.
+        assert "result" in post(client, priv, CALL).json()
+        assert sent == ["tools/list", "tools/call"]
         listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         assert "result" in post(client, priv, listing).json()
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"content": []}}
         assert "result" in post(client, priv, CALL).json()
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{**TOOL, "description": "Changed"}]}}
-        assert post(client, priv, listing).json()["error"]["code"] == -32002
+        assert post(client, priv, listing).json()["result"]["tools"] == []   # drifted: hidden
         upstream.called = False
         assert post(client, priv, CALL).json()["error"]["code"] == -32002
         assert not upstream.called
+        # Quarantine holds even when the upstream reverts, until an operator re-approves.
         upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL]}}
-        assert post(client, priv, listing).json()["error"]["code"] == -32002
+        assert post(client, priv, listing).json()["result"]["tools"] == []
+        assert post(client, priv, CALL).json()["error"]["code"] == -32002
 
-@pytest.mark.parametrize("method", ["resources/read", "resources/list", "prompts/get", "prompts/list", "completion/complete"])
+# resources/list|templates/list|read and prompts/list|get are mediated by approval
+# pins (tests/test_resources_prompts.py); everything else stays outside.
+@pytest.mark.parametrize("method", ["resources/subscribe", "resources/unsubscribe", "completion/complete",
+                                    "sampling/createMessage", "elicitation/create", "roots/list"])
 @pytest.mark.parametrize("mode", ["enforce", "shadow", "off"])
 def test_unsupported_surface_never_forwarded(build, method, mode):
     app, deps, upstream, priv = build(cfg_overrides={"enforcement_mode": mode, "method_allowlist_enforce": False})
@@ -92,14 +103,20 @@ def test_real_admin_routes_cannot_read_or_mutate_other_tenant(build, monkeypatch
         asyncio.run(engine.dispose())
 
 def test_non_listing_response_cannot_verify_a_pin(build):
-    upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL]}})
+    sent = []
+    def respond(message):
+        sent.append(message["method"])
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"content": [TOOL]}}
+    upstream = FakeUpstream(respond)
     app, deps, upstream, priv = build(roles={"agent-1": ["read_file"]}, upstream=upstream,
                                     schema_locks={"read_file": compute_hash(TOOL)})
     with TestClient(app) as client:
         post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
-        upstream.called = False
+        sent.clear()
+        # The gateway's own re-observation gets a non-listing reply: no pin is
+        # verified and the call itself is never forwarded.
         assert post(client, priv, CALL).json()["error"]["code"] == -32002
-        assert not upstream.called
+        assert sent == ["tools/list"]
 
 def test_later_drift_is_quarantined_even_if_first_tool_is_unpinned(build):
     upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
@@ -112,3 +129,20 @@ def test_later_drift_is_quarantined_even_if_first_tool_is_unpinned(build):
         upstream.called = False
         assert post(client, priv, CALL).json()["error"]["code"] == -32002
         assert not upstream.called
+
+def test_unapproved_unpinned_upstream_tool_is_hidden_without_breaking_listing(build):
+    extra = {"name": "read_internal_note", "description": "Not approved", "inputSchema": {"type": "object"}}
+    upstream = FakeUpstream({"jsonrpc": "2.0", "id": 1, "result": {"tools": [TOOL, extra]}})
+    app, deps, upstream, priv = build(roles={"agent-1": ["read_file"]}, upstream=upstream,
+                                    schema_locks={"read_file": compute_hash(TOOL)})
+    with TestClient(app) as client:
+        listing = post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
+        assert [tool["name"] for tool in listing["result"]["tools"]] == ["read_file"]
+        upstream.called = False
+        hidden = {**CALL, "params": {"name": "read_internal_note", "arguments": {}}}
+        assert "error" in post(client, priv, hidden).json()
+        assert not upstream.called
+        # An approved tool that drifts is hidden and quarantined, never listed or called.
+        upstream.response = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{**TOOL, "description": "Changed"}, extra]}}
+        assert post(client, priv, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["result"]["tools"] == []
+        assert "read_file" in deps.schema_lock.quarantined

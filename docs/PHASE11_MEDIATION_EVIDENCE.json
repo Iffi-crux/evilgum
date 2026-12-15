@@ -1,0 +1,40 @@
+{
+  "phase": 11,
+  "atlas_id": "MCP-013",
+  "status": "implemented_local_verified_staging_pending",
+  "full_problem_verified": false,
+  "local": {
+    "tests": 674,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "seconds": 66.273,
+    "timestamp": "2026-10-28T22:52:41.212847+05:00",
+    "junit_sha256": "a181f93fbc2e56f01c730d924591e8b0c003ca54989dbeebe05b77ba8c259fb0"
+  },
+  "staging": {
+    "instance": "i-0cd9d294751160b6d",
+    "region": "eu-north-1",
+    "regression_command_id": "0d2a9e6c-e9e3-4db9-abbf-24e381d7f8b2",
+    "regression_status": "submitted_result_not_retrieved",
+    "boundary_status": "not_run",
+    "bundle_sha256": "de492f8f3e84c70eb0e9ab82f79fc1557046f4f97304fe7f44415e1ed8a8837a",
+    "blocker": "Local WSL service timeout 0x8007274c before AWS CLI execution"
+  },
+  "phase10_status": "quality_acceptance_failed",
+  "production_deployed": false,
+  "other_ec2_accessed": false,
+  "source_sha256": {
+    "interceptor/mediation.py": "a8b5e7f740674b59df5c41b226d4bf3e511529079db83f75ecfa5c96df7605bc",
+    "interceptor/github_adapter.py": "c08905b306e0d3c592b1815ee70c748bab80c88f744147ee4e45e1c32a6f36e4",
+    "interceptor/app.py": "6fd536b4cc06ac49f05616da010ff251c81ddb90e0c9e2e3af92c662023fdfc5",
+    "tests/test_phase11_mediation.py": "bdda6ff18e3bc9f2706addcfe8475b8e445b7531f4654595bd288e5b3f5708d9",
+    "tests/test_github_adapter.py": "87a10520b59f985b4fbdeef427fe08a74a16e9fc08118834343fa74f9101e517",
+    "staging/mediation_adapter_fixture.py": "5a86d5cf5036ed80647d3ffa46d2d2dcd394c757ad14ccb2269b09241f56ca2c",
+    "staging/mediation_boundary_checks.py": "8674505d866ad0e99480aa5f6cc21af3247cb9d47897ba786aa9ba6bde3c6612",
+    "staging/run_dns_boundary.sh": "871e5df1784426a6c8330e7dcaa26c38d3459544d27fbf402e2e9abb1e38378b",
+    "staging/dispatch.py": "2e911af2ed50b7eb57fb359d0b2da7c7ec1e045d1d446a9659039f0dbab5c459",
+    "staging/phase11_ops.py": "baa5cc0d955e57ed520af911c204c163450b73a0deb969fe594d915ef7f912a7"
+  },
+  "verification": "docs/PHASE11_MEDIATION_VERIFICATION.md"
+}

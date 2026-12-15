@@ -3,7 +3,8 @@ import json
 import dataclasses
 import pytest
 import jwt
-from fastapi import APIRouter
+
+from fastapi import APIRouter, FastAPI
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
 
@@ -97,7 +98,9 @@ def build(cfg, rsa_keys):
     def _build(*, roles=None, upstream=None, macaroon_root=b"a-strong-root-key-32bytes-xxxxxx",
                schema_locks=None, enforce_lock=True, learn=False, pii=None, cfg_overrides=None,
                rate_capacity=1000, rate_refill=500.0, alert_hook=None,
-               rate_limiter=None, rbac=None, taint=None, audit=None, metrics=None):
+               rate_limiter=None, rbac=None, taint=None, audit=None, metrics=None,
+               identity_registry=None, audit_governance=None, safe_fetch=None, output_provenance=None, inventory=None,
+               workloads=None, action_policy=None):
         c = dataclasses.replace(cfg, **(cfg_overrides or {}))
         r = fakeredis.FakeRedis(decode_responses=True)
         r2 = fakeredis.FakeRedis(decode_responses=True)
@@ -130,6 +133,13 @@ def build(cfg, rsa_keys):
             alert_hook=alert_hook,
             audit=audit,
             metrics=metrics,
+            identity_registry=identity_registry,
+            audit_governance=audit_governance,
+            safe_fetch=safe_fetch,
+            output_provenance=output_provenance,
+            inventory=inventory,
+            workloads=workloads,
+            action_policy=action_policy,
         )
         # Minimal in-memory admin router to exercise the scope guard.
         admin = APIRouter(prefix="/admin", tags=["admin"])
@@ -143,3 +153,25 @@ def build(cfg, rsa_keys):
         app = create_app(c, deps)
         return app, deps, up, priv
     return _build
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "raw_mcp_headers: send MCP requests exactly as written "
+                            "(no automatic 2026-07-28 Mcp-Method/Mcp-Name headers)")
+
+
+@pytest.fixture(autouse=True)
+def _compliant_modern_mcp_test_clients(request, monkeypatch):
+    """EG-11: a 2026-07-28 client must send Mcp-Method (and Mcp-Name where it
+    applies) matching the body. In-process test clients of the gateway do so
+    unless a test opts out with ``raw_mcp_headers`` to exercise the checks."""
+    if request.node.get_closest_marker("raw_mcp_headers"):
+        return
+    import httpx
+    from tests.mcp_headers import add_standard_headers
+    original = httpx.ASGITransport.handle_async_request
+
+    async def handle(self, outgoing):
+        add_standard_headers(outgoing)
+        return await original(self, outgoing)
+    monkeypatch.setattr(httpx.ASGITransport, "handle_async_request", handle)

@@ -13,6 +13,7 @@ dashboard, where unbounded labels don't blow up a time-series database.
 """
 from __future__ import annotations
 
+import bisect
 import time
 from typing import Dict, List
 
@@ -38,11 +39,13 @@ class MetricsCollector:
         self._requests += 1
 
     def observe_latency(self, seconds: float) -> None:
+        # Count the observation once, in the first bucket whose bound holds;
+        # render() accumulates buckets into Prometheus' cumulative "le" form.
         self._lat_count += 1
         self._lat_sum += seconds
-        for i, b in enumerate(_BUCKETS):
-            if seconds <= b:
-                self._bucket_counts[i] += 1
+        i = bisect.bisect_left(_BUCKETS, seconds)
+        if i < len(_BUCKETS):
+            self._bucket_counts[i] += 1
 
     def timer(self) -> "_Timer":
         return _Timer(self)

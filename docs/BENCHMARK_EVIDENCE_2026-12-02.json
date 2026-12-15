@@ -1,0 +1,215 @@
+{
+  "security": {
+    "total_attacks": 56,
+    "blocked": 56,
+    "block_rate_pct": 100.0,
+    "by_class": {
+      "cmd_injection": {
+        "blocked": 10,
+        "total": 10,
+        "rate": 100.0
+      },
+      "sqli": {
+        "blocked": 4,
+        "total": 4,
+        "rate": 100.0
+      },
+      "path_traversal": {
+        "blocked": 5,
+        "total": 5,
+        "rate": 100.0
+      },
+      "xss": {
+        "blocked": 3,
+        "total": 3,
+        "rate": 100.0
+      },
+      "ssrf": {
+        "blocked": 3,
+        "total": 3,
+        "rate": 100.0
+      },
+      "template_injection": {
+        "blocked": 3,
+        "total": 3,
+        "rate": 100.0
+      },
+      "cmd_injection_encoded": {
+        "blocked": 3,
+        "total": 3,
+        "rate": 100.0
+      },
+      "path_traversal_encoded": {
+        "blocked": 3,
+        "total": 3,
+        "rate": 100.0
+      },
+      "sqli_encoded": {
+        "blocked": 3,
+        "total": 3,
+        "rate": 100.0
+      },
+      "auth_bypass": {
+        "blocked": 8,
+        "total": 8,
+        "rate": 100.0
+      },
+      "rbac_bypass": {
+        "blocked": 2,
+        "total": 2,
+        "rate": 100.0
+      },
+      "protocol_bypass": {
+        "blocked": 5,
+        "total": 5,
+        "rate": 100.0
+      },
+      "ifc_exfil": {
+        "blocked": 3,
+        "total": 3,
+        "rate": 100.0
+      },
+      "dos": {
+        "blocked": 1,
+        "total": 1,
+        "rate": 100.0
+      }
+    },
+    "misses": []
+  },
+  "fuzz": {
+    "iterations": 3000,
+    "crashes": 0,
+    "server_errors_5xx": 0
+  },
+  "load": {
+    "c1": {
+      "requests": 600,
+      "throughput_rps": 598.9,
+      "p50_ms": 1.23,
+      "p95_ms": 3.78,
+      "p99_ms": 4.76,
+      "max_ms": 5.98
+    },
+    "c10": {
+      "requests": 600,
+      "throughput_rps": 667.4,
+      "p50_ms": 1.18,
+      "p95_ms": 40.35,
+      "p99_ms": 52.97,
+      "max_ms": 100.86
+    },
+    "c50": {
+      "requests": 600,
+      "throughput_rps": 671.5,
+      "p50_ms": 1.16,
+      "p95_ms": 251.74,
+      "p99_ms": 489.04,
+      "max_ms": 538.65
+    }
+  },
+  "compliance": {
+    "MCP05": {
+      "name": "Command Injection",
+      "blocked": 34,
+      "total": 34,
+      "rate": 100.0
+    },
+    "ASI03": {
+      "name": "Tool Misuse",
+      "blocked": 22,
+      "total": 22,
+      "rate": 100.0
+    },
+    "ASI05": {
+      "name": "Inadequate Guardrails",
+      "blocked": 10,
+      "total": 10,
+      "rate": 100.0
+    },
+    "API7": {
+      "name": "SSRF",
+      "blocked": 3,
+      "total": 3,
+      "rate": 100.0
+    },
+    "MCP06": {
+      "name": "Intent-Flow Subversion",
+      "blocked": 3,
+      "total": 3,
+      "rate": 100.0
+    },
+    "MCP07": {
+      "name": "Insufficient AuthN/AuthZ",
+      "blocked": 8,
+      "total": 8,
+      "rate": 100.0
+    },
+    "API2": {
+      "name": "Broken Auth",
+      "blocked": 8,
+      "total": 8,
+      "rate": 100.0
+    },
+    "ASI04": {
+      "name": "Identity/Privilege Abuse",
+      "blocked": 10,
+      "total": 10,
+      "rate": 100.0
+    },
+    "MCP02": {
+      "name": "Privilege Escalation",
+      "blocked": 2,
+      "total": 2,
+      "rate": 100.0
+    },
+    "API1": {
+      "name": "BOLA",
+      "blocked": 2,
+      "total": 2,
+      "rate": 100.0
+    },
+    "API5": {
+      "name": "BFLA",
+      "blocked": 2,
+      "total": 2,
+      "rate": 100.0
+    },
+    "API8": {
+      "name": "Security Misconfig",
+      "blocked": 5,
+      "total": 5,
+      "rate": 100.0
+    },
+    "MCP10": {
+      "name": "Context Injection / Over-sharing",
+      "blocked": 3,
+      "total": 3,
+      "rate": 100.0
+    },
+    "API6": {
+      "name": "Sensitive Business Flows",
+      "blocked": 3,
+      "total": 3,
+      "rate": 100.0
+    },
+    "ASI06": {
+      "name": "Sensitive Info Disclosure",
+      "blocked": 3,
+      "total": 3,
+      "rate": 100.0
+    },
+    "API4": {
+      "name": "Unrestricted Consumption",
+      "blocked": 1,
+      "total": 1,
+      "rate": 100.0
+    },
+    "ASI08": {
+      "name": "DoS / Resource Exhaustion",
+      "blocked": 1,
+      "total": 1,
+      "rate": 100.0
+    }
+  }
+}

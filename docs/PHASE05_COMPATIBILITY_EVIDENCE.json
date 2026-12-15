@@ -1,0 +1,44 @@
+{
+  "phase": 5,
+  "atlas_record": "MCP-005",
+  "status": "verified_for_supported_gateway_boundary",
+  "focused_tests": 14,
+  "compatibility_boundary_tests": 117,
+  "local_regression": {
+    "tests": 383,
+    "warnings": 119,
+    "duration_seconds": 60.51
+  },
+  "staging": {
+    "instance": "i-0cd9d294751160b6d",
+    "command_id": "51f8a558-4bbf-49a9-9300-96985964aaa6",
+    "bundle_sha256": "9c44497593bb62726215f7a595c4c663a12063b6eeff0aa0c9bc8081c67073af",
+    "bundle_files": 86,
+    "tests": 383,
+    "warnings": 4,
+    "duration_seconds": 30.06
+  },
+  "properties_verified": [
+    "2025-11-25 official Python SDK initialize/list/call flow",
+    "2026-07-28 local server discovery and per-request metadata",
+    "structured unsupported-version response",
+    "header and metadata version agreement",
+    "bidirectional legacy-modern upstream translation",
+    "no caller authorization forwarded upstream",
+    "modern upstream results validated before legacy downgrade",
+    "input and output JSON Schema 2020-12 secured subset",
+    "output schema and annotation drift quarantine",
+    "pre-existing pins preserved when optional modern fields are absent",
+    "unsupported configured upstream version fails startup",
+    "invalid structured output blocked before egress"
+  ],
+  "excluded_profiles": [
+    "stateful or SSE transport",
+    "stdio transport",
+    "resources, prompts, tasks, sampling and elicitation",
+    "arbitrary extension methods"
+  ],
+  "external_acceptance": "named desktop and third-party 2026-07-28 client matrix pending availability",
+  "protected_instances_changed": false,
+  "production_deployed": false
+}

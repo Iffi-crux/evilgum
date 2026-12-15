@@ -1,9 +1,51 @@
 # Replace all values; keep real secrets outside version control.
 GATEWAY_JWT_PUBLIC_KEY="<issuer-public-PEM>"
+# Alternative for key rotation: clear GATEWAY_JWT_PUBLIC_KEY and set this HTTPS URL.
+GATEWAY_JWT_JWKS_URL=
 GATEWAY_JWT_AUDIENCE=mcp-gateway
 GATEWAY_JWT_ISSUER=https://your-issuer.example/
 MACAROON_ROOT_KEY=<generate-at-least-32-random-bytes>
 REDIS_PASSWORD=<generate-a-strong-password>
 UPSTREAM_MCP_URL=https://your-supported-upstream.example/mcp
+MCP_UPSTREAM_PROTOCOL_VERSION=2025-11-25
+# OAuth protected-resource mode. When enabled, JWT audience must exactly equal
+# the public /mcp resource URI and the one advertised issuer must match JWT issuer.
+OAUTH_PROTECTED_RESOURCE_ENABLED=false
+OAUTH_RESOURCE_URI=https://your-gateway.example/mcp
+OAUTH_AUTHORIZATION_SERVERS=https://your-issuer.example/
+OAUTH_SCOPES_SUPPORTED=mcp:tools tools:calculate
+OAUTH_BASE_SCOPES=mcp:tools
+OAUTH_TOOL_SCOPES_JSON={}
+# Authenticated agents require this IdP-issued scope to exchange an existing,
+# actor-bound EvilGum delegation for an attenuated child delegation.
+GATEWAY_DELEGATION_SCOPE=mcp.delegate
+
+# Optional gateway-owned fetch tools. Keep disabled until each public hostname
+# and the dotted URL argument path have been reviewed and schema-pinned.
+SAFE_FETCH_TOOLS_JSON={}
+SAFE_FETCH_ALLOWED_HOSTS=
+SAFE_FETCH_TIMEOUT_SECONDS=10
+SAFE_FETCH_MAX_BYTES=1048576
+SAFE_FETCH_MAX_PDF_PAGES=32
+SAFE_FETCH_MAX_TEXT_CHARS=100000
 WEBHOOK_URL=
 # Issue JWT eg_epoch from recovery init; mount reviewed pins and TLS secret files.
+
+# Phases 12/13: opt-in local/staging verification profiles. Activation is sticky
+# in security.db. Read docs/PHASE12_13_RUNBOOK.md before a coordinated rollout.
+OUTPUT_PROVENANCE_REQUIRED=false
+MODE_POLICY_REQUIRED=false
+MODE_POLICY_PATH=
+MODE_POLICY_TRUST_FILE=
+MODE_POLICY_DEPLOYMENT=
+# Phase 15 observed inventory (optional, sticky after first activation).
+# Required storage/audit failure or capacity exhaustion blocks dispatch.
+INVENTORY_REQUIRED=false
+INVENTORY_MAX_EVENTS_PER_TENANT=100000
+WORKLOAD_POLICY_REQUIRED=false
+WORKLOAD_POLICY_PATH=
+# Optional Phase 21 startup gate. Set both to true with the signed policy files
+# described in docs/PHASE21_POLICY_ACCEPTANCE_PLAN.md before enabling.
+ACTION_POLICY_ACCEPTANCE_REQUIRED=false
+ACTION_POLICY_SIGNATURE_REQUIRED=false
+

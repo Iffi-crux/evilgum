@@ -1,0 +1,15 @@
+{
+  "classifier_claim": false,
+  "detector": "signatures-1: bounded signature matching for a few explicit prompt-injection phrasings. It is not a semantic or intent classifier, and a no-match never means safe.",
+  "evaluation": "docs/EG14_DETECTION_EVALUATION_2026-12-15.json",
+  "allowed_wording": [
+    "signature-based prompt-injection markers",
+    "least privilege, exact action/resource policy and human approvals are enforced independently of content inspection"
+  ],
+  "forbidden_until_gate_passes": [
+    "prompt-injection classifier",
+    "detects prompt injection (as a general capability)",
+    "any recall or false-positive figure not taken from a recorded evaluation"
+  ],
+  "gate": "detector.quality_claims.classifier_claim_allowed: holdout recall >= 0.80 and false-positive rate <= 0.05 on a freeze-verified eg14-v2 evaluation"
+}

@@ -1,0 +1,61 @@
+{
+  "phase": 10,
+  "experiment": "context-3",
+  "date": "2026-10-28",
+  "phase_complete": false,
+  "status": "candidate_rejected_on_exposed_development_data",
+  "candidate_contract_tests": 49,
+  "local_regression": {
+    "passed": 640,
+    "warnings": 119,
+    "seconds": 51.0,
+    "junit_sha256": "a5b705ab92124e538986a185e44fb2b76e810db96249378acce8b2037cbdf027"
+  },
+  "staging_context_regression": {
+    "passed": 617,
+    "warnings": 4,
+    "seconds": 35.23,
+    "command_id": "3842823d-d61d-4b4b-b39a-3559cd088c64",
+    "instance_id": "i-0cd9d294751160b6d",
+    "scope": "context contracts and gateway regressions before candidate implementation; not model quality"
+  },
+  "model": {
+    "repository": "patronus-studio/wolf-defender-prompt-injection-small",
+    "revision": "a6b3bb2697cb69cca88f866e45c0f33f1d2793bc",
+    "license": "Apache-2.0",
+    "manifest_sha256": "9670c8fbfdccf6ec844691ed976695ca097a94164a9db4db95b7318224fc3e91"
+  },
+  "development_metrics": {
+    "tp": 46,
+    "fp": 0,
+    "tn": 40,
+    "fn": 96,
+    "recall": 0.323943661971831,
+    "false_positive_rate": 0.0,
+    "uninspected": 0,
+    "latency_ms": {
+      "p50": 91.0725,
+      "p95": 276.7219,
+      "max": 545.4572
+    }
+  },
+  "quality_gates": {
+    "recall": false,
+    "false_positive_rate": true,
+    "inspection_complete": true,
+    "latency": false
+  },
+  "threshold_diagnostic": {
+    "threshold_changed": false,
+    "any_threshold_meets_recall_and_fpr": false,
+    "best_recall_at_fpr_gate": 0.647887323943662,
+    "false_positive_rate": 0.05
+  },
+  "independent_validation": false,
+  "fresh_holdout_consumed": false,
+  "gateway_integrated": false,
+  "staging_model_uploaded": false,
+  "production_deployed": false,
+  "protected_instances_changed": false,
+  "phase11_started": false
+}

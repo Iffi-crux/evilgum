@@ -11,7 +11,11 @@ def test_kms_client_factory():
     aws_client = get_kms_client("aws")
     assert isinstance(aws_client.provider, AWSKMSProvider)
     
-    vault_client = get_kms_client("vault")
+    os.environ["VAULT_TOKEN"] = "test-token"
+    try:
+        vault_client = get_kms_client("vault")
+    finally:
+        del os.environ["VAULT_TOKEN"]
     assert isinstance(vault_client.provider, HashiCorpVaultProvider)
 
 def test_kms_caching():

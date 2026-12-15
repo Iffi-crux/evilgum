@@ -1,0 +1,35 @@
+{
+  "phase": 4,
+  "atlas_record": "MCP-004",
+  "status": "verified_for_supported_gateway_boundary",
+  "focused_tests": 8,
+  "runtime_receipt_boundary_tests": 41,
+  "local_regression": {
+    "tests": 369,
+    "warnings": 119,
+    "duration_seconds": 58.39
+  },
+  "staging": {
+    "instance": "i-0cd9d294751160b6d",
+    "command_id": "79a75be4-354f-4c5a-8bc9-bc7d9ca9cae7",
+    "bundle_sha256": "a8afe3250bb09658f0a030f2391e86876d03c106c1a307eb6ec5a93e8c2f2387",
+    "tests": 369,
+    "warnings": 4,
+    "duration_seconds": 30.09
+  },
+  "properties_verified": [
+    "tenant-scoped signed lineage export",
+    "identity-policy-approval-delegation-intent edge verification",
+    "pinned provider receipt signature and exact intent binding",
+    "terminal receipt and outcome agreement",
+    "tamper detection",
+    "missing evidence remains incomplete",
+    "receipt replay idempotency",
+    "interrupted proof write recovery",
+    "no raw authorization credentials in lineage",
+    "proof storage failure blocks pre-dispatch authorization"
+  ],
+  "real_provider_acceptance": "pending disposable repository and restricted provider credentials",
+  "protected_instances_changed": false,
+  "production_deployed": false
+}

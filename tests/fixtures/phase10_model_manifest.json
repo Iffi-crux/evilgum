@@ -1,0 +1,11 @@
+{
+  "model": "Horizon-Labs/prompt-injection-guard-small",
+  "revision": "0e3774536debbcd71dbb8534ef71451b583853b8",
+  "license": "Apache-2.0",
+  "files": {
+    "model_quantized.onnx": "61cd0741cdbfcc229e32e1de1392f352736d87d1e8b3c2b67ad9836bb7910d5d",
+    "tokenizer.json": "47834a7dbbb0c4324fe9569fe47955241594a9ee539c9e478755d6fbc51e5f46",
+    "config.json": "d6264037c9aa4b3d821c1c9a0329572033adbdb622788ecca91c3636066d9622",
+    "README.md": "9bbe0defa7b7394dfb086fcc4804c73cd0856bd47a947b834b669d945bd95608"
+  }
+}

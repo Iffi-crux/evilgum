@@ -1,0 +1,40 @@
+{
+  "phase": 6,
+  "atlas_record": "MCP-007",
+  "status": "verified_for_supported_gateway_boundary",
+  "focused_tests": 25,
+  "oauth_identity_boundary_tests": 174,
+  "local_regression": {
+    "tests": 408,
+    "warnings": 119,
+    "duration_seconds": 41.62
+  },
+  "staging": {
+    "instance_id": "i-0cd9d294751160b6d",
+    "ssm_command_id": "0fc59475-1fc3-425a-b1dc-04a278ea66fd",
+    "bundle_files": 88,
+    "bundle_sha256": "0afa34f6a825b6cd83db1428abe859b2ad5bfe9b9751436932d2cf4c90553113",
+    "tests": 408,
+    "warnings": 4,
+    "duration_seconds": 31.65
+  },
+  "properties_verified": [
+    "RFC 9728 protected-resource metadata derived from exact public resource URI",
+    "host-header-independent discovery and bearer challenges",
+    "authorization header only; query tokens rejected",
+    "exact JWT issuer and resource audience validation",
+    "one advertised issuer equals the verifier issuer",
+    "base and per-tool least-privilege scope challenges",
+    "scope names hidden from RBAC-unauthorized callers",
+    "OAuth scope enforcement survives incident off mode",
+    "bounded JWKS rotation without indefinite key caching",
+    "production JWKS cannot bypass RS256/ES256 algorithm policy",
+    "invalid and non-finite JWKS cache lifetimes fail startup",
+    "official SDK discovery, DCR, S256 PKCE, resource and redirect flow",
+    "step-up authorization with base and operation scope union",
+    "caller bearer token not forwarded upstream"
+  ],
+  "external_acceptance": "deployed authorization server, CIMD-capable client and production consent flow remain deployment choices",
+  "protected_instances_changed": false,
+  "production_deployed": false
+}

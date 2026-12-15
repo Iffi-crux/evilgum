@@ -1,0 +1,41 @@
+{
+  "phase": 2,
+  "atlas_record": "MCP-002",
+  "status": "implementation_verified_real_provider_pending",
+  "focused": {
+    "tests": 48,
+    "warnings": 2,
+    "duration_seconds": 11.88
+  },
+  "local_regression": {
+    "tests": 354,
+    "warnings": 119,
+    "duration_seconds": 44.13
+  },
+  "staging": {
+    "instance": "i-0cd9d294751160b6d",
+    "command_id": "b0f978cd-9568-4764-908e-78f6d222f723",
+    "status": "Success",
+    "tests": 354,
+    "warnings": 4,
+    "duration_seconds": 27.82
+  },
+  "properties_verified": [
+    "exact tenant, agent, tool, action and repository authorization",
+    "explicit deny precedence",
+    "separate adapter-held read and write credentials",
+    "identical broad credential rejected",
+    "caller credentials never forwarded",
+    "direct adapter call rejected",
+    "altered and replayed intents rejected",
+    "denied requests create zero synthetic provider effects"
+  ],
+  "external_acceptance_pending": [
+    "disposable GitHub repository",
+    "fine-grained Issues read-only token",
+    "separate fine-grained Issues read-write token",
+    "confirmation of one allowed issue and zero denied effects"
+  ],
+  "protected_instances_changed": false,
+  "production_deployed": false
+}
